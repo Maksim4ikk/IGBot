@@ -129,7 +129,7 @@ def _profile_info(cl: WebInstaClient, uid: str) -> dict:
             "following_count": int(user.get("following_count", -1) if user.get("following_count") is not None else -1),
         }
     except (PleaseWaitFewMinutes, ApiError, UserNotFound, LoginRequired, requests.RequestException) as e:
-        log.warning("[Профіль] Дані профілю не отримано (%s) — покажу лише лічильники зі списків", e)
+        log.info("[Профіль] Instagram тимчасово не віддав опис профілю (%s) — беру збережені дані й лічильники зі списків", e)
         return {}
 
 
@@ -183,6 +183,12 @@ def friends_refresh() -> str:
         log.info("[Профіль] Оновлюю підписників і підписки @%s...", username)
 
         head = _profile_info(cl, uid)
+        if not head:
+            # Instagram не віддав опис (напр. 429) — лишаємо ім'я, опис і аватар із попереднього знімка
+            with _CACHE_LOCK:
+                old_snap = _read_cache() or {}
+            if old_snap.get("username") == username:
+                head = {k: old_snap.get(k, "") for k in ("full_name", "bio", "pic")}
         f_expected = int(head.get("followers_count", -1))
         g_expected = int(head.get("following_count", -1))
 

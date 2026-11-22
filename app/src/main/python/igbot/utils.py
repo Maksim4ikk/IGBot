@@ -20,9 +20,13 @@ def get_local_tz(name: str = ""):
 
 
 def nap(seconds: float, stop_event: threading.Event) -> bool:
-    end = time.monotonic() + max(0.0, seconds)
+    """Пауза, що переривається зупинкою. Час рахуємо за двома годинниками: коли Android присипляє процесор,
+    монотонний годинник стоїть, і пауза розтягувалась би на години, а настінний іде далі."""
+    span = max(0.0, seconds)
+    end_mono = time.monotonic() + span
+    end_wall = time.time() + span
     while not stop_event.is_set():
-        left = end - time.monotonic()
+        left = min(end_mono - time.monotonic(), end_wall - time.time())
         if left <= 0:
             return False
         stop_event.wait(min(1.0, left))

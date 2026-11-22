@@ -59,30 +59,57 @@ object WebApi {
         if (!unfollow && before == "following") return reply("ok", "already")
         if (!unfollow && before == "requested") return reply("requested", "already")
 
-        // 3) головна кнопка шапки
-        if (clickJs(wv, FriendScripts.CLICK_MAIN_JS) != "clicked") return reply("no_button", detail(st))
-
-        // 4) відписка: у меню та (для приватних акаунтів) у діалозі підтвердження натискаємо «Відписатись»
-        if (unfollow) {
-            for (round in 1..3) {
-                delay(1300)
-                if (clickJs(wv, FriendScripts.CLICK_UNFOLLOW_JS) != "clicked") break
-                delay(1200)
-                st = WebSession.evalJson(wv, FriendScripts.STATE_JS)
-                if (st.optString("state") == "follow") break
-            }
-        }
-
-        // 5) перевіряємо, що кнопка змінила стан
+        // 3–5) Натискаємо кнопку й перевіряємо результат; робимо до двох повних спроб.
+        // Найчастіша причина not_confirmed — клік потрапив на ще «неживу» кнопку (на повільній мережі сторінка не
+        // встигла підключити обробники) або меню з «Відписатись» відкрилось пізніше, ніж ми чекали. Тому: пауза
+        // перед кліком, очікування меню до 5 с, а якщо стан не змінився — перезавантажуємо сторінку. Це і
+        // перевірка справжнього стану на сервері, і чистий аркуш для другої спроби.
         val wanted = if (unfollow) setOf("follow") else setOf("following", "requested")
-        if (st.optString("state") !in wanted) {
-            st = WebSession.poll(wv, FriendScripts.STATE_JS, 8, { it.optString("state") in wanted })
+        var after = before
+        for (attempt in 1..2) {
+            delay(1500)
+            if (clickJs(wv, FriendScripts.CLICK_MAIN_JS) != "clicked") return reply("no_button", detail(st))
+
+            if (unfollow) {
+                var clicked = false
+                for (tick in 1..10) {
+                    delay(500)
+                    if (clickJs(wv, FriendScripts.CLICK_UNFOLLOW_JS) == "clicked") {
+                        clicked = true
+                        break
+                    }
+                }
+                if (clicked) {
+                    // для приватних акаунтів після меню може з'явитись діалог підтвердження — тиснемо ще раз
+                    for (round in 1..2) {
+                        delay(1200)
+                        st = WebSession.evalJson(wv, FriendScripts.STATE_JS)
+                        if (st.optString("state") == "follow") break
+                        if (clickJs(wv, FriendScripts.CLICK_UNFOLLOW_JS) != "clicked") break
+                    }
+                }
+            }
+
+            st = WebSession.poll(wv, FriendScripts.STATE_JS, 6, { it.optString("state") in wanted })
+            after = st.optString("state")
+            if (after in wanted || st.optBoolean("blocked")) break
+
+            // стан не змінився: перезавантажуємо сторінку й дивимось, що Instagram реально має
+            WebSession.evalJs(wv, "location.reload(); 'ok'")
+            delay(3500)
+            st = WebSession.poll(
+                wv, FriendScripts.STATE_JS, 10,
+                { it.optBoolean("login") || it.optBoolean("missing") || it.optString("state") != "none" }
+            )
+            after = st.optString("state")
+            if (st.optBoolean("login") || st.optBoolean("missing") || after in wanted || st.optBoolean("blocked")) break
         }
-        val after = st.optString("state")
         return when {
+            st.optBoolean("login") -> reply("login", st.optString("title"))
             !unfollow && after == "requested" -> reply("requested", "")
             after in wanted -> reply("ok", "")
             st.optBoolean("blocked") -> reply("blocked", detail(st))
+            st.optBoolean("missing") -> reply("not_found", "акаунт недоступний: ${detail(st)}")
             else -> reply("not_confirmed", "було=$before стало=$after ${detail(st)}")
         }
     }

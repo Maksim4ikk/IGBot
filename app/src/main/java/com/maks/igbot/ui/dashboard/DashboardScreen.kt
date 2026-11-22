@@ -154,6 +154,16 @@ fun DashboardScreen(
                             val intent = Intent(context, BotForegroundService::class.java).apply {
                                 action = "START_WORKER"
                             }
+                            // Один раз просимо вимкнути економію батареї: інакше Android присипляє воркер
+                            // при вимкненому екрані (довгі паузи між лайками).
+                            val pm = context.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+                            val uiPrefs = context.getSharedPreferences("igbot_ui", Context.MODE_PRIVATE)
+                            if (!pm.isIgnoringBatteryOptimizations(context.packageName) &&
+                                !uiPrefs.getBoolean("battery_prompted", false)
+                            ) {
+                                uiPrefs.edit().putBoolean("battery_prompted", true).apply()
+                                requestIgnoreBatteryOptimizations(context)
+                            }
                             ContextCompat.startForegroundService(context, intent)
                         } else {
                             scope.launch { withContext(Dispatchers.IO) { BotEngine.stopWorker(context) } }

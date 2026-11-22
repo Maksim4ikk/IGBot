@@ -251,7 +251,7 @@ class BotForegroundService : Service() {
 
     private fun renewWakeLockIfNeeded() {
         val renewalIntervalMs = 10 * 60 * 60 * 1000L
-        if (SystemClock.elapsedRealtime() - wakeLockAcquiredAt >= renewalIntervalMs) {
+        if (wakeLock?.isHeld != true || SystemClock.elapsedRealtime() - wakeLockAcquiredAt >= renewalIntervalMs) {
             if (wakeLock?.isHeld == true) wakeLock?.release()
             acquireWakeLock()
         }

@@ -74,13 +74,17 @@ class RateLimiter:
             since = time.time() - 3600
             if self.db.used_since(self.account, kind, since) >= cap:
                 oldest = self.db.oldest_since(self.account, kind, since) or time.time()
-                nap(max(5.0, oldest + 3600 - time.time()) + random.uniform(1, 20), self.stop_event)
+                wait = max(5.0, oldest + 3600 - time.time()) + random.uniform(1, 20)
+                log.info("[Воркер] Ліміт на годину (%d) вичерпано — чекаю %s", cap, fmt_secs(wait))
+                nap(wait, self.stop_event)
                 continue
             last = self.db.last_action(self.account, kind)
             if last:
                 gap = 3600 / cap * last[1] * jitter
                 remaining = last[0] + gap - time.time()
                 if remaining > 0:
+                    if remaining >= 45:
+                        log.info("[Воркер] Темп %d/год: наступна дія через %s", cap, fmt_secs(remaining))
                     nap(remaining, self.stop_event)
                     continue
             return True

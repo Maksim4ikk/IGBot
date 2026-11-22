@@ -32,7 +32,10 @@ def start_worker_thread() -> None:
             db = Database()
             MainWorker(Settings.load(), db).run_daemon()
         except Exception as e:
-            log.error("[Воркер Стоп] %s", _reason(e))
+            if isinstance(e, StopWork) and state.STOP_WORKER.is_set():
+                log.info("[Воркер] Зупинено користувачем")
+            else:
+                log.error("[Воркер Стоп] %s", _reason(e))
         finally:
             try:
                 if db is not None:
@@ -72,7 +75,10 @@ def start_scraper_thread(source_type: str, target: str, amount: int = 0) -> None
             db = Database()
             ScraperBot(Settings.load(), db).scrape(source_type, target, int(amount or 0))
         except Exception as e:
-            log.error("[Парсер Стоп] %s", _reason(e))
+            if isinstance(e, StopWork) and state.STOP_SCRAPER.is_set():
+                log.info("[Парсер] Зупинено користувачем")
+            else:
+                log.error("[Парсер Стоп] %s", _reason(e))
         finally:
             try:
                 if db is not None:

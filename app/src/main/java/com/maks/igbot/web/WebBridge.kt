@@ -141,16 +141,42 @@ object WebBridge {
     private fun pageDetail(st: JSONObject): String =
         "title=${st.optString("title")} path=${st.optString("path")} text=${st.optString("text")}"
 
+    /**
+     * Чому на сторінці немає потрібного елемента: "network" — Chromium показав свою сторінку помилки мережі
+     * («Webpage not available»); "gone" — Instagram пише, що пост чи профіль не існує; "" — причина невідома.
+     */
+    private fun pageProblem(st: JSONObject): String {
+        val s = "${st.optString("title")} ${st.optString("text")}".lowercase()
+        val network = listOf(
+            "webpage not available", "could not be loaded", "net::err", "no internet",
+            "веб-сторінка недоступна", "не вдалося завантажити"
+        )
+        val gone = listOf(
+            "page not found", "page isn't available", "page isn’t available", "link you followed may be broken",
+            "сторінку не знайдено", "сторінка недоступна", "страница недоступна", "страница не найдена"
+        )
+        return when {
+            network.any { it in s } -> "network"
+            gone.any { it in s } -> "gone"
+            else -> ""
+        }
+    }
+
     private suspend fun doLike(code: String, ua: String, cookiesJson: String): String {
         if (!CODE_RE.matches(code)) return result("error", "невірний код поста: $code")
         val wv = WebSession.open("${WebSession.BASE}/p/$code/", ua, cookiesJson) { cancelled }
             ?: return if (cancelled) cancelledResult() else result("timeout", "сторінка поста не завантажилась за 30 с")
 
         // чекаємо, поки сторінка "оживе" і з'явиться панель дій під постом
-        var st = WebSession.poll(wv, WebScripts.STATE_JS, 15, { it.optBoolean("login") || it.optBoolean("found") }) { cancelled }
+        var st = WebSession.poll(
+            wv, WebScripts.STATE_JS, 15,
+            { it.optBoolean("login") || it.optBoolean("found") || pageProblem(it).isNotEmpty() }
+        ) { cancelled }
         if (cancelled) return cancelledResult()
         if (st.optBoolean("login")) return result("login", st.optString("title"))
         if (!st.optBoolean("found")) {
+            val problem = pageProblem(st)
+            if (problem.isNotEmpty()) return result(problem, pageDetail(st))
             return result("no_button", pageDetail(st) + " labels=${st.optString("labels")}")
         }
         if (st.optBoolean("liked")) return result("already_liked")
@@ -177,6 +203,7 @@ object WebBridge {
             delay(1000)
             st = WebSession.evalJson(wv, WebScripts.PROFILE_JS)
             if (st.optString("status", "wait") != "wait") break
+            if (pageProblem(st) == "network") break
             // Даємо повільній сторінці час відрендерити сітку та кілька разів запускаємо lazy loading.
             when (i) {
                 3, 8, 13, 18, 23, 28 ->
@@ -188,6 +215,7 @@ object WebBridge {
         if (cancelled) return cancelledResult()
         val status = st.optString("status", "wait").let { if (it == "wait") "unknown" else it }
         if (status == "unknown") {
+            if (pageProblem(st) == "network") return result("network", pageDetail(st), "codes" to "")
             // для діагностики: що під заголовком профілю та які кнопки є внизу сторінки
             val btns = WebSession.evalJson(wv, WebScripts.TAIL_JS).optString("tail")
             return result(
