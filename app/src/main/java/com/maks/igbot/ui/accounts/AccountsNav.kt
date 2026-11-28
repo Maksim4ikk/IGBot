@@ -26,6 +26,8 @@ import java.text.NumberFormat
 
 private const val ROUTE_ACCOUNTS = ""
 private const val ROUTE_PROFILE = "profile"
+internal const val ROUTE_COMMENTS = "comments"
+internal const val ROUTE_REPLIES = "replies"
 
 /**
  * Вкладка «Акаунти» з вкладеними екранами: список акаунтів → мій профіль → список (підписники,
@@ -44,6 +46,13 @@ fun AccountsScreen(context: Context) {
         FriendsRepository.events.collect { Toast.makeText(context, it, Toast.LENGTH_LONG).show() }
     }
 
+    // Повідомлення репозиторію коментарів (підсумок «Відповісти на всі», помилки)
+    LaunchedEffect(Unit) {
+        com.maks.igbot.data.CommentsRepository.events.collect {
+            Toast.makeText(context, it, Toast.LENGTH_LONG).show()
+        }
+    }
+
     when (route) {
         ROUTE_ACCOUNTS -> AccountsMain(context = context, onOpenMain = { route = ROUTE_PROFILE })
         ROUTE_PROFILE -> MyProfileScreen(
@@ -51,6 +60,8 @@ fun AccountsScreen(context: Context) {
             onBack = { route = ROUTE_ACCOUNTS },
             onOpenList = { route = it }
         )
+        ROUTE_COMMENTS -> CommentsScreen(context = context, onBack = { route = ROUTE_PROFILE })
+        ROUTE_REPLIES -> RepliesScreen(context = context, onBack = { route = ROUTE_PROFILE })
         else -> FriendsListScreen(context = context, kind = route, onBack = { route = ROUTE_PROFILE })
     }
 }

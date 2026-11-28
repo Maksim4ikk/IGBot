@@ -32,3 +32,17 @@ __all__ = [
     "stop_worker_thread", "unlock_all", "friends_action", "friends_get_cached", "friends_progress",
     "friends_refresh",
 ]
+
+
+# ── коментарі та заготовлені відповіді ──────────────────────────────
+from igbot.comments import (  # noqa: E402
+    comment_reply,
+    comments_get_cached,
+    comments_progress,
+    comments_refresh,
+    replies_get,
+    replies_save,
+)
+
+__all__ = [*globals().get("__all__", []), "comment_reply", "comments_get_cached", "comments_progress",
+           "comments_refresh", "replies_get", "replies_save"]

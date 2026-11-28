@@ -115,6 +115,19 @@ fun MyProfileScreen(context: Context, onBack: () -> Unit, onOpenList: (String) -
                 }
             }
 
+            // ── коментарі та відповіді ──────────────────────────────
+            AppCard {
+                Text("Коментарі", fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                androidx.compose.material3.Button(
+                    onClick = { onOpenList(ROUTE_COMMENTS) },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("Отримані коментарі") }
+                androidx.compose.material3.OutlinedButton(
+                    onClick = { onOpenList(ROUTE_REPLIES) },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("Заготовлені відповіді") }
+            }
+
             // ── взаємність ──────────────────────────────────────────
             AppCard {
                 Text("Взаємність", fontWeight = FontWeight.Bold, fontSize = 17.sp)
