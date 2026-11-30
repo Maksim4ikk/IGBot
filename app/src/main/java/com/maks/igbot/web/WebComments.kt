@@ -13,8 +13,8 @@ import kotlin.random.Random
  * https://www.instagram.com/p/<код>/comments/, знаходить коментар, натискає «Відповісти», вставляє текст і
  * натискає «Опублікувати» — як людина (так само працюють лайк і підписка).
  *
- * Викликається з Python (igbot/comments.py): reply(...) — відповідь на коментар; listPosts(...) — усі пости профілю;
- * readComments(...) — коментарі під постом (так читаємо, коли Instagram віддає HTTP-API як HTML).
+ * Викликається з Python: request(...) — запит до API зсередини WebView (igbot/instagram_client.py, коли Instagram
+ * віддає HTML); reply(...) / listPosts(...) / readComments(...) — запасний шлях igbot/comments.py через сторінки.
  *
  * Повертає JSON {"status": ..., "detail": ...}.
  * status: ok | blocked | login | no_button | not_confirmed | timeout | error
@@ -32,6 +32,8 @@ object WebComments {
     private const val STAGNANT_LIMIT = 6
     private const val MAX_POST_ROUNDS = 120
     private const val MAX_READ_ROUNDS = 90
+    private var fetchWv: android.webkit.WebView? = null
+    private var fetchSid = ""
     private const val SCROLL_DOWN = "window.scrollTo(0, document.documentElement.scrollHeight || document.body.scrollHeight); 'ok'"
 
     /** kind = "p" | "reel" (від цього залежить адреса сторінки коментарів). Блокує потік Python до кінця. */
@@ -62,6 +64,18 @@ object WebComments {
     fun readComments(code: String, kind: String, me: String, userAgent: String, cookiesJson: String): String =
         guarded { doRead(code, kind, me, userAgent, cookiesJson) }
 
+    /**
+     * HTTP-запит до API Instagram зсередини WebView — справжній браузерний відбиток. Викликається з Python
+     * (WebInstaClient._web_req), коли звичайний запит отримав HTML / 404 / 429.
+     * Спершу пробує app id, що спрацював минулого разу (prefer), потім знайдений на сторінці, потім обидва відомі
+     * (мобільний сайт / настільний). -> {"ok": true, "status": 200, "ctype": ..., "text": ..., "appId": ..., "note": ...}
+     * або {"status": "timeout|error", "detail": ...}.
+     */
+    @JvmStatic
+    fun request(
+        method: String, path: String, body: String, userAgent: String, cookiesJson: String, uid: String, prefer: String
+    ): String = guarded { doRequest(method, path, body, userAgent, cookiesJson, uid, prefer) }
+
     private fun guarded(block: suspend () -> String): String =
         try {
             runBlocking(Dispatchers.IO) { WebSession.mutex.withLock { block() } }
@@ -85,6 +99,7 @@ object WebComments {
             ?: return result("timeout", "сторінка коментарів не завантажилась за 30 с")
 
         val cfg = JSONObject().put("id", commentId).put("uname", uname).put("snip", clean(commentText)).put("reply", reply)
+            .put("code", code)
 
         // 1) шукаємо коментар; список підвантажується прокруткою, тому гортаємо, поки він не з'явиться
         val locate = CommentScripts.build(cfg, CommentScripts.LOCATE)
@@ -97,6 +112,7 @@ object WebComments {
             st = WebSession.evalJson(wv, locate)
             val s = st.optString("status")
             if (s == "login") return result("login", detail(st))
+            if (s == "wrong_page") return result("no_button", "відкрилась не та сторінка (очікували пост $code): ${detail(st)}")
             if (s == "found") {
                 found = true
                 break
@@ -118,9 +134,32 @@ object WebComments {
         when (st.optString("status")) {
             "clicked" -> Unit
             "login" -> return result("login", detail(st))
+            "wrong_page" -> return result("no_button", "відкрилась не та сторінка (очікували пост $code): ${detail(st)}")
+            "mismatch" -> return result("no_button", "під цим id інший автор — не відповідаю: ${detail(st)}")
             else -> return result("no_button", "кнопки «Відповісти» не знайдено: ${detail(st)}")
         }
         delay(Random.nextLong(900L, 1700L))
+
+        // 2b) Режим відповіді має ввімкнутись, інакше текст піде ЗВИЧАЙНИМ коментарем під постом, а не відповіддю
+        val mode = CommentScripts.build(cfg, CommentScripts.REPLYMODE)
+        var engaged = false
+        for (attempt in 1..2) {
+            for (i in 1..6) {
+                delay(450L)
+                st = WebSession.evalJson(wv, mode)
+                if (st.optBoolean("engaged")) {
+                    engaged = true
+                    break
+                }
+            }
+            if (engaged) break
+            if (attempt == 1) { // другий спосіб натискання: повна послідовність подій вказівника
+                val alt = JSONObject(cfg.toString()).put("alt", true)
+                st = WebSession.evalJson(wv, CommentScripts.build(alt, CommentScripts.CLICK_REPLY))
+                delay(600L)
+            }
+        }
+        if (!engaged) return result("no_button", "режим відповіді не ввімкнувся — звичайний коментар не публікую: ${detail(st)}")
 
         // 3) текст у полі коментаря (Instagram сам ставить туди @нік)
         val fill = CommentScripts.build(cfg, CommentScripts.FILL)
@@ -162,6 +201,67 @@ object WebComments {
             }
         }
         return if (st.optBoolean("blocked")) result("blocked", detail(st)) else result("not_confirmed", detail(st))
+    }
+
+    private fun sidOf(cookiesJson: String): String =
+        try {
+            JSONObject(cookiesJson).optString("sessionid")
+        } catch (e: Exception) {
+            ""
+        }
+
+    private suspend fun doRequest(
+        method: String, path: String, body: String, ua: String, cookiesJson: String, uid: String, prefer: String
+    ): String {
+        val m = method.uppercase()
+        if (m != "GET" && m != "POST") return result("error", "метод $m не підтримується")
+        if (!path.startsWith("/api/") && !path.startsWith("/graphql/")) return result("error", "шлях має починатись з /api/: $path")
+        val sid = sidOf(cookiesJson)
+
+        // Сторінка Instagram, відкрита для цього акаунта, підходить для кількох запитів поспіль.
+        var page = fetchWv
+        var ready = false
+        if (page != null && sid.isNotEmpty() && sid == fetchSid) {
+            val probe = try {
+                WebSession.evalJson(
+                    page,
+                    "JSON.stringify({o: location.origin, c: document.cookie.indexOf('ds_user_id=' + " +
+                        JSONObject.quote(uid) + ") >= 0})"
+                )
+            } catch (e: Exception) {
+                JSONObject()
+            }
+            ready = probe.optString("o") == BASE && probe.optBoolean("c")
+        }
+        if (!ready) {
+            page = WebSession.open("$BASE/", ua, cookiesJson)
+                ?: return result("timeout", "Instagram не завантажився за 30 с")
+            fetchWv = page
+            fetchSid = sid
+            delay(2500L) // дати SPA завантажитись: звідти беремо www-claim і налаштування
+        }
+        val wv = page ?: return result("timeout", "WebView недоступний")
+
+        val cfg = JSONObject().put("m", m).put("p", path).put("b", body).put("prefer", prefer)
+            .put("mobile", ua.contains("Mobile", ignoreCase = true))
+        WebSession.evalJs(wv, CommentScripts.build(cfg, CommentScripts.FETCH))
+        var st = JSONObject()
+        var waited = 0
+        while (waited < 45_000) {
+            delay(300L)
+            waited += 300
+            st = WebSession.evalJson(wv, "JSON.stringify(window.__igbF || {pending: true})")
+            if (!st.optBoolean("pending")) break
+        }
+        if (st.optBoolean("pending") || st.length() == 0) return result("timeout", "відповідь на запит не прийшла за 45 с")
+        return JSONObject()
+            .put("ok", true)
+            .put("status", st.optInt("status"))
+            .put("ctype", clean(st.optString("ctype")))
+            .put("text", clean(st.optString("text")))
+            .put("appId", clean(st.optString("appId")))
+            .put("note", clean(st.optString("note")))
+            .toString()
     }
 
     private suspend fun doListPosts(username: String, maxPosts: Int, ua: String, cookiesJson: String): String {
@@ -233,9 +333,9 @@ object WebComments {
                 } else {
                     stagnant++
                 }
-                val settled = st.optInt("clicked", 0) == 0 && stagnant >= 3
+                val settled = st.optInt("clicked", 0) == 0 && stagnant >= 5
                 if (settled && (rendered || round >= 8)) break
-                if (stagnant >= 10) break
+                if (stagnant >= 12) break
             }
             if (rendered) break
         }
@@ -274,7 +374,7 @@ object WebComments {
     }
 
     private fun detail(st: JSONObject): String =
-        listOf("status", "how", "title", "path", "count", "top", "times", "rendered", "pending", "hasReply", "hasInput", "labels", "val", "value", "err")
+        listOf("status", "how", "title", "path", "count", "top", "times", "rendered", "pending", "hasReply", "hasInput", "engaged", "user", "ph", "labels", "val", "value", "err")
             .mapNotNull { k -> st.optString(k).takeIf { it.isNotEmpty() }?.let { "$k=$it" } }
             .joinToString(" ")
 
@@ -461,6 +561,7 @@ function alertText() {
     val LOCATE = """
 if (loggedOut()) return JSON.stringify({status: 'login'});
 var res = base();
+if (CFG.code && location.pathname.indexOf('/' + CFG.code) < 0) { res.status = 'wrong_page'; return JSON.stringify(res); }
 res.count = document.querySelectorAll('time').length;
 var loc = locate();
 if (!loc) { res.status = 'wait'; return JSON.stringify(res); }
@@ -475,12 +576,24 @@ return JSON.stringify(res);
     val CLICK_REPLY = """
 if (loggedOut()) return JSON.stringify({status: 'login'});
 var res = base();
+if (CFG.code && location.pathname.indexOf('/' + CFG.code) < 0) { res.status = 'wrong_page'; return JSON.stringify(res); }
 var loc = locate();
 if (!loc) { res.status = 'no_block'; return JSON.stringify(res); }
+// знайдений за id блок має належати очікуваному автору — інакше відповіли б не тому
+var author = loc.how === 'id' ? nearestUser(loc.anchor) : UNAME;
+if (author && UNAME && author.toLowerCase() !== UNAME.toLowerCase()) { res.status = 'mismatch'; res.user = author; return JSON.stringify(res); }
 var btn = findReply(loc);
 if (!btn) { res.status = 'no_button'; res.labels = labelsOf(loc.block); return JSON.stringify(res); }
 try { btn.scrollIntoView({block: 'center'}); } catch (e) {}
-btn.click();
+function fire(el, type) {
+  var Ctor = (type.indexOf('pointer') === 0 && window.PointerEvent) ? PointerEvent : MouseEvent;
+  try { el.dispatchEvent(new Ctor(type, {bubbles: true, cancelable: true, view: window, pointerType: 'touch', isPrimary: true})); } catch (e) {}
+}
+if (CFG.alt) {
+  ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].forEach(function (t) { fire(btn, t); });
+} else {
+  btn.click();
+}
 res.status = 'clicked';
 res.how = loc.how;
 return JSON.stringify(res);
@@ -541,32 +654,38 @@ if (loggedOut()) return JSON.stringify({status: 'login'});
 var res = base();
 var MORE = /load more|more comments|view more|view replies|view all \d+ replies|більше коментар|додатков\w* коментар|завантажити ще|переглянути відповіді|переглянути ще|показати ще|більше відповід|больше комментар|ещё комментар|еще комментар|загрузить ещё|показать ещё|посмотреть ответы|просмотреть ответы|więcej komentarz|mehr kommentare|más comentarios|plus de commentaires|altri commenti|mais comentários/i;
 var clicked = 0, pending = 0, now = Date.now();
-var btns = document.querySelectorAll('button, [role="button"]');
-for (var j = 0; j < btns.length; j++) {
-  var el = btns[j];
-  if (!visible(el)) continue;
-  var svg = el.querySelector('svg[aria-label]');
+var cands = document.querySelectorAll('button, [role="button"], [aria-label]');
+for (var j = 0; j < cands.length; j++) {
+  var el = cands[j];
+  var target = (el.closest && el.closest('button, [role="button"], a')) || el;
+  if (!visible(target)) continue;
+  var svg = el.querySelector ? el.querySelector('svg[aria-label]') : null;
   var label = (svg && svg.getAttribute('aria-label')) || el.getAttribute('aria-label') || '';
   var t = norm(txt(el));
   if (!((label && MORE.test(label)) || (t && t.length < 50 && MORE.test(t)))) continue;
-  if ((el.__igbT && now - el.__igbT < 5000) || clicked >= 6) { pending++; continue; }
-  el.__igbT = now;
-  try { el.click(); clicked++; } catch (e) { pending++; }
+  if ((target.__igbT && now - target.__igbT < 5000) || clicked >= 6) { pending++; continue; }
+  target.__igbT = now;
+  try {
+    if (typeof target.click === 'function') target.click();
+    else target.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true, view: window}));
+    clicked++;
+  } catch (e) { pending++; }
 }
-// гортаємо: контейнер із власною прокруткою і вікно
-var best = null, bestH = 0, els = document.querySelectorAll('div');
-for (var i = 0; i < els.length; i++) {
-  var e = els[i];
+// гортаємо всі контейнери з власною прокруткою, останній коментар у видиму зону й вікно
+var boxes = document.querySelectorAll('div, main, section, ul, ol, article');
+for (var i = 0; i < boxes.length; i++) {
+  var e = boxes[i];
   if (e.scrollHeight <= e.clientHeight + 20) continue;
   var oy = getComputedStyle(e).overflowY;
-  if ((oy === 'auto' || oy === 'scroll') && e.scrollHeight > bestH) { best = e; bestH = e.scrollHeight; }
+  if (oy === 'auto' || oy === 'scroll' || oy === 'overlay') e.scrollTop = e.scrollHeight;
 }
-if (best) best.scrollTop = best.scrollHeight;
+var links = document.querySelectorAll('a[href*="/c/"]');
+if (links.length) { try { links[links.length - 1].scrollIntoView({block: 'end'}); } catch (e2) {} }
 window.scrollTo(0, document.documentElement.scrollHeight || document.body.scrollHeight);
 // скільки коментарів (разом із відповідями) вже підвантажено
-var ids = {}, top = {}, n = 0, nt = 0, as = document.querySelectorAll('a[href*="/c/"]');
-for (var k = 0; k < as.length; k++) {
-  var m = /\/c\/(\d+)(?:\/r\/(\d+))?/.exec(as[k].getAttribute('href') || '');
+var ids = {}, top = {}, n = 0, nt = 0;
+for (var k = 0; k < links.length; k++) {
+  var m = /\/c\/(\d+)(?:\/r\/(\d+))?/.exec(links[k].getAttribute('href') || '');
   if (!m) continue;
   var key = m[2] || m[1];
   if (!ids[key]) { ids[key] = 1; n++; }
@@ -659,6 +778,72 @@ for (var i = 0; i < as.length; i++) {
 res.status = 'ok';
 res.count = out.length;
 res.codes = out.join(',');
+return JSON.stringify(res);
+"""
+
+    /** Запит до API зсередини сторінки (fetch із заголовками SPA; пробує кілька X-IG-App-ID): результат у window.__igbF. */
+    val FETCH = """
+window.__igbF = null;
+var P = CFG;
+var html = '';
+try { html = document.documentElement.innerHTML; } catch (e) {}
+function find(re) { var m = re.exec(html); return m ? m[1] : ''; }
+var csrf = ((document.cookie || '').match(/(?:^|; )csrftoken=([^;]+)/) || [])[1] || '';
+var claim = '';
+try { claim = sessionStorage.getItem('www-claim-v2') || ''; } catch (e) {}
+var ajax = find(/"server_revision":\s*(\d{6,})/) || '1';
+var ids = [];
+function add(v) { if (v && ids.indexOf(v) < 0) ids.push(v); }
+add(P.prefer);
+add(find(/"(?:app_id|APP_ID|appId)"\s*:\s*"(\d{12,18})"/));
+if (P.mobile) { add('1217981644879628'); add('936619743392459'); } else { add('936619743392459'); add('1217981644879628'); }
+var out = {status: 0, ctype: '', text: '', appId: '', note: 'no attempt'};
+var i = 0;
+function finish(o) { window.__igbF = o; }
+function attempt() {
+  if (i >= ids.length) { finish(out); return; }
+  var id = ids[i++];
+  var h = {'Accept': '*/*', 'X-Requested-With': 'XMLHttpRequest', 'X-IG-App-ID': id, 'X-ASBD-ID': '129477',
+           'X-IG-WWW-Claim': claim || '0', 'X-Instagram-AJAX': ajax, 'X-CSRFToken': csrf};
+  var opt = {method: P.m, headers: h, credentials: 'include', referrer: location.href};
+  if (P.m === 'POST') { h['Content-Type'] = 'application/x-www-form-urlencoded'; opt.body = P.b || ''; }
+  var note = 'try=' + i + '/' + ids.length + ' claim=' + (claim ? 'yes' : 'no') + ' csrf=' + (csrf ? 'yes' : 'no') + ' ajax=' + ajax;
+  fetch(P.p, opt).then(function (r) {
+    return r.text().then(function (t) {
+      var ct = r.headers.get('content-type') || '';
+      var h1 = t.replace(/^\s+/, '').slice(0, 1);
+      var isJson = /json/i.test(ct) || h1 === '{' || h1 === '[';
+      out = {status: r.status, ctype: ct, text: isJson ? t : t.slice(0, 300), appId: id, note: note};
+      // JSON-помилка «не той клієнт» (напр. useragent mismatch) — пробуємо наступний app id; справжні відповіді повертаємо одразу
+      var again = isJson && r.status >= 400 && i < ids.length &&
+        !/login_required|require_login|feedback_required|challenge|checkpoint|please wait|spam|rate/i.test(t.slice(0, 400));
+      if (isJson && !again) finish(out); else attempt();
+    });
+  }).catch(function (e) {
+    out = {status: 0, ctype: '', text: '', appId: id, note: note + ' error=' + String(e)};
+    attempt();
+  });
+}
+attempt();
+return 'started';
+"""
+
+    /** Чи ввімкнувся режим відповіді (у полі @нік, плейсхолдер або «Відповідь для…»): engaged. */
+    val REPLYMODE = """
+var res = base();
+var ta = input();
+res.hasInput = !!ta;
+var low = UNAME.toLowerCase();
+var v = ta ? String(ta.value || '') : '';
+var ph = ta ? String(ta.getAttribute('placeholder') || ta.getAttribute('aria-label') || '') : '';
+var comp = ta ? txt(ta.closest('form') || ta.parentElement || document.body) : '';
+res.val = v.slice(0, 40);
+res.ph = ph.slice(0, 50);
+var byValue = v.toLowerCase().indexOf('@' + low) === 0;
+var byPlaceholder = !!low && ph.toLowerCase().indexOf(low) >= 0;
+var banner = /replying to|відповідь для|відповідаєте|відповідь користувачу|ответ для|отвечаете/i.test(comp) && norm(comp).indexOf(low) >= 0;
+res.engaged = byValue || byPlaceholder || banner;
+res.status = 'state';
 return JSON.stringify(res);
 """
 

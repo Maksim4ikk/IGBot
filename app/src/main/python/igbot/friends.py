@@ -133,6 +133,32 @@ def _profile_info(cl: WebInstaClient, uid: str) -> dict:
         return {}
 
 
+def _profile_info_web(cl: WebInstaClient, username: str) -> dict:
+    """Запасний опис профілю через web_profile_info (інший ендпоінт, ніж users/<id>/info/, і ліміт окремий)."""
+    def num(v) -> int:
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return -1
+
+    try:
+        data = cl._req("GET", f"{cl.API}/users/web_profile_info/?username={quote(username)}",
+                       context="дані профілю (web)", quiet_html=True)
+        user = (data.get("data") or {}).get("user") or {}
+        if not user:
+            return {}
+        return {
+            "full_name": user.get("full_name") or "",
+            "bio": user.get("biography") or "",
+            "pic": user.get("profile_pic_url_hd") or user.get("profile_pic_url") or "",
+            "followers_count": num((user.get("edge_followed_by") or {}).get("count")),
+            "following_count": num((user.get("edge_follow") or {}).get("count")),
+        }
+    except (PleaseWaitFewMinutes, ApiError, UserNotFound, LoginRequired, requests.RequestException) as e:
+        log.info("[Профіль] web_profile_info теж не віддав опис профілю (%s)", e)
+        return {}
+
+
 def _fetch_users(cl: WebInstaClient, uid: str, kind: str):
     """Повний список підписників/підписок. kind: followers | following.
     Повертає ([[pk, username, full_name, profile_pic_url], ...], дочитано_до_кінця)."""
@@ -182,7 +208,7 @@ def friends_refresh() -> str:
         cl, username, uid = _client(cfg)
         log.info("[Профіль] Оновлюю підписників і підписки @%s...", username)
 
-        head = _profile_info(cl, uid)
+        head = _profile_info(cl, uid) or _profile_info_web(cl, username)
         if not head:
             # Instagram не віддав опис (напр. 429) — лишаємо ім'я, опис і аватар із попереднього знімка
             with _CACHE_LOCK:

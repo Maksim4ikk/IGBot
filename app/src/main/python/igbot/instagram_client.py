@@ -16,6 +16,12 @@ from .errors import (
 )
 from .models import StoryItem, UserInfo, UserShort
 from .state import log
+from urllib.parse import urlencode as _urlencode
+from . import state as _igstate
+
+
+class _WebUnavailable(Exception):
+    """WebView не зміг дати JSON (не Android, сторінка не завантажилась або знову HTML)."""
 
 
 class WebInstaClient:
@@ -113,7 +119,7 @@ class WebInstaClient:
             fallback_csrf = old_csrf or "".join(random.choices(string.ascii_letters + string.digits, k=32))
             self.session.cookies.set("csrftoken", fallback_csrf, domain=".instagram.com")
 
-    def _req(self, method: str, url: str, delay: Optional[tuple] = None,
+    def _req_raw(self, method: str, url: str, delay: Optional[tuple] = None,
              context: str = "", quiet_html: bool = False, _csrf_retried: bool = False, **kwargs) -> dict:
         lo, hi = delay if delay else self.delay_range
         time.sleep(random.uniform(lo, hi))
@@ -182,6 +188,155 @@ class WebInstaClient:
         if data.get("status") == "fail":
             log.warning("IG fail (%s): %s", resp.status_code, str(data)[:300])
             raise ApiError(msg or f"status=fail ({resp.status_code})")
+        return data
+
+    # ── v3: запасні шляхи, коли Instagram віддає API як HTML / 404 / 429 ─────────────────
+    MOBILE_APP_ID = "1217981644879628"   # X-IG-App-ID мобільного сайту (для настільного — APP_ID)
+    WEB_CLASS = "com.maks.igbot.web.WebComments"
+    WEB_FIRST_TTL = 6 * 3600             # скільки секунд після невдачі одразу йдемо через WebView
+    _WEB_FIRST: dict = {}                # sessionid -> час, до якого запити йдуть через WebView
+    _APP_ID_OK: dict = {}                # "mobile" / "desktop" -> app id, з яким Instagram віддав JSON
+    _APP_ID_LOADED = False
+
+    def _ua_kind(self) -> str:
+        return "mobile" if "mobile" in str(self.session.headers.get("User-Agent", "")).lower() else "desktop"
+
+    @classmethod
+    def _load_app_ids(cls) -> None:
+        if cls._APP_ID_LOADED:
+            return
+        cls._APP_ID_LOADED = True
+        try:
+            data = json.loads((_igstate.APP_DIR / "ig_app_id.json").read_text(encoding="utf-8"))
+            for k, v in data.items():
+                if k in ("mobile", "desktop") and str(v).isdigit():
+                    cls._APP_ID_OK.setdefault(k, str(v))
+        except Exception:
+            pass
+
+    @classmethod
+    def _remember_app_id(cls, kind: str, app_id: str) -> None:
+        if not app_id or cls._APP_ID_OK.get(kind) == app_id:
+            return
+        cls._APP_ID_OK[kind] = app_id
+        try:
+            (_igstate.APP_DIR / "ig_app_id.json").write_text(json.dumps(cls._APP_ID_OK), encoding="utf-8")
+        except Exception:
+            pass
+
+    @staticmethod
+    def _soft_block(e: Exception) -> bool:
+        """Відмови, які Instagram дає клієнтам «не з браузера»: HTML замість JSON, 404 маршруту, 429, 401/403."""
+        if isinstance(e, (UserNotFound, PleaseWaitFewMinutes)):
+            return True
+        if isinstance(e, LoginRequired):
+            return "Відмова доступу" in str(e)
+        return isinstance(e, ApiError) and "Не-JSON" in str(e)
+
+    def _req(self, method: str, url: str, *args, **kwargs) -> dict:
+        """Запит до API. Якщо Instagram віддав HTML / 404 / 429 (типова «тиха» відмова клієнтам не з браузера):
+        1) пробуємо інший X-IG-App-ID (мобільний сайт і настільний мають різні);
+        2) далі — той самий запит зсередини WebView (справжній браузерний відбиток).
+        Шлях, що спрацював, запам'ятовується на кілька годин."""
+        if "/api/v1/" not in url:
+            return self._req_raw(method, url, *args, **kwargs)
+        self._load_app_ids()
+        kind = self._ua_kind()
+        known = self._APP_ID_OK.get(kind)
+        if known and self.session.headers.get("X-IG-App-ID") != known:
+            self.session.headers["X-IG-App-ID"] = known
+        sid = self._cookie("sessionid")
+        if self._WEB_FIRST.get(sid, 0) > time.time():
+            try:
+                return self._web_req(method, url, kwargs)
+            except _WebUnavailable as w:
+                log.info("[Web] WebView-запит не дав JSON (%s) — пробую звичайний", w)
+        try:
+            return self._req_raw(method, url, *args, **kwargs)
+        except (UserNotFound, PleaseWaitFewMinutes, ApiError, LoginRequired) as first:
+            if not self._soft_block(first):
+                raise
+            if not isinstance(first, PleaseWaitFewMinutes):  # при 429 зайвих запитів не робимо
+                cur = str(self.session.headers.get("X-IG-App-ID", self.APP_ID))
+                alt = self.MOBILE_APP_ID if cur == self.APP_ID else self.APP_ID
+                self.session.headers["X-IG-App-ID"] = alt
+                try:
+                    data = self._req_raw(method, url, *args, **kwargs)
+                    self._remember_app_id(kind, alt)
+                    log.info("[Web] Instagram віддав JSON з X-IG-App-ID %s — запам'ятав для %s UA", alt, kind)
+                    return data
+                except (UserNotFound, PleaseWaitFewMinutes, ApiError, LoginRequired):
+                    self.session.headers["X-IG-App-ID"] = cur
+            try:
+                data = self._web_req(method, url, kwargs)
+            except _WebUnavailable as w:
+                log.info("[Web] WebView-запит не дав JSON (%s)", w)
+                raise first
+            self._WEB_FIRST[sid] = time.time() + self.WEB_FIRST_TTL
+            log.info("[Web] Instagram віддає JSON лише браузеру — наступні запити іду через WebView (~%d год)",
+                     self.WEB_FIRST_TTL // 3600)
+            return data
+
+    def _web_req(self, method: str, url: str, kwargs: dict) -> dict:
+        """Той самий запит зсередини WebView (com.maks.igbot.web.WebComments.request)."""
+        try:
+            from java import jclass  # доступно лише в Chaquopy (Android)
+        except ImportError as e:
+            raise _WebUnavailable("не Android") from e
+        lo, hi = kwargs.get("delay") or self.delay_range
+        time.sleep(random.uniform(lo, hi))
+        path = url[len(self.BASE):] if url.startswith(self.BASE) else url
+        params = kwargs.get("params")
+        if params:
+            path += ("&" if "?" in path else "?") + _urlencode(params)
+        data = kwargs.get("data")
+        body = _urlencode(data) if isinstance(data, dict) else (str(data) if data else "")
+        cookies = json.dumps({c.name: c.value for c in self.session.cookies if c.value})
+        kind = self._ua_kind()
+        try:
+            raw = jclass(self.WEB_CLASS).request(
+                method.upper(), path, body, str(self.session.headers.get("User-Agent", "")),
+                cookies, self._cookie("ds_user_id"), str(self._APP_ID_OK.get(kind, "")))
+        except Exception as e:  # у т.ч. UnicodeError
+            raise _WebUnavailable(f"{type(e).__name__}: {e}") from e
+        try:
+            res = json.loads(str(raw))
+        except ValueError as e:
+            raise _WebUnavailable("некоректна відповідь WebView") from e
+        if not res.get("ok"):
+            raise _WebUnavailable(f"{res.get('status', '?')}: {str(res.get('detail', ''))[:160]}")
+        status = int(res.get("status") or 0)
+        text = str(res.get("text") or "")
+        try:
+            body_json = json.loads(text)
+        except ValueError:
+            raise _WebUnavailable(
+                f"HTTP {status} {str(res.get('ctype') or '')[:40]}, початок {text[:80]!r}; {res.get('note', '')}"
+            ) from None
+        if not isinstance(body_json, dict):
+            raise _WebUnavailable("відповідь не є об'єктом")
+        if res.get("appId"):
+            self._remember_app_id(kind, str(res["appId"]))
+        return self._check_json(body_json, status, method, path)
+
+    def _check_json(self, data: dict, status: int, method: str, path: str) -> dict:
+        msg = str(data.get("message", "")).lower()
+        endpoint = path.split("?", 1)[0][:90]
+        if status == 429:
+            raise PleaseWaitFewMinutes(f"Забагато запитів (429, WebView): {method} {endpoint}")
+        if status == 404:
+            raise UserNotFound(f"404 Not Found (WebView): {method} {endpoint}")
+        if data.get("require_login") is True or "login_required" in msg or "user_has_logged_out" in msg:
+            raise LoginRequired(msg or "require_login")
+        if "challenge_required" in msg or "checkpoint_required" in msg:
+            raise ChallengeRequired("Підтвердіть вхід в офіційному додатку Instagram!")
+        if "feedback_required" in msg or data.get("spam") is True:
+            raise FeedbackRequired(data.get("feedback_message", "Action Block"))
+        if "please wait" in msg or ("wait" in msg and status == 400):
+            raise PleaseWaitFewMinutes(msg)
+        if data.get("status") == "fail":
+            log.warning("IG fail (WebView %s): %s", status, str(data)[:300])
+            raise ApiError(msg or f"status=fail ({status})")
         return data
 
     # ── вхід ────────────────────────────────────────────────────────

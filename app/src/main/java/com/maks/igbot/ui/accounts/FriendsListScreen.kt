@@ -1,5 +1,6 @@
 package com.maks.igbot.ui.accounts
 
+import androidx.compose.foundation.clickable
 import android.content.Context
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -187,8 +188,9 @@ private fun FriendRow(
     enabled: Boolean,
     onClick: () -> Unit
 ) {
+    val context = androidx.compose.ui.platform.LocalContext.current
     Row(
-        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+        modifier = Modifier.fillMaxWidth().clickable { openInstagramProfile(context, user.username) }.padding(vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         AccountAvatar(

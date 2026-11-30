@@ -51,20 +51,34 @@ fun AccountAvatar(url: String, letter: String, size: Dp) {
         mutableStateOf(if (url.isBlank()) null else AvatarBitmapCache.get(url))
     }
 
+    // v3: до 3 спроб із паузою та браузерним User-Agent (CDN Instagram інколи відповідає помилкою або 429)
     LaunchedEffect(url) {
         if (bitmap == null && url.startsWith("https://")) {
-            bitmap = withContext(Dispatchers.IO) {
-                runCatching {
-                    val connection = URL(url).openConnection() as HttpURLConnection
-                    connection.connectTimeout = 10_000
-                    connection.readTimeout = 10_000
-                    connection.instanceFollowRedirects = true
-                    try {
-                        connection.inputStream.use { BitmapFactory.decodeStream(it) }
-                    } finally {
-                        connection.disconnect()
-                    }
-                }.getOrNull()?.also { AvatarBitmapCache.put(url, it) }
+            var attempt = 0
+            while (bitmap == null && attempt < 3) {
+                bitmap = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val connection = URL(url).openConnection() as HttpURLConnection
+                        connection.connectTimeout = 10_000
+                        connection.readTimeout = 10_000
+                        connection.instanceFollowRedirects = true
+                        connection.setRequestProperty(
+                            "User-Agent",
+                            "Mozilla/5.0 (Linux; Android 14; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) " +
+                                "Chrome/124.0.0.0 Mobile Safari/537.36"
+                        )
+                        connection.setRequestProperty("Accept", "image/avif,image/webp,image/*,*/*;q=0.8")
+                        try {
+                            connection.inputStream.use { BitmapFactory.decodeStream(it) }
+                        } finally {
+                            connection.disconnect()
+                        }
+                    }.getOrNull()?.also { AvatarBitmapCache.put(url, it) }
+                }
+                if (bitmap == null) {
+                    attempt++
+                    if (attempt < 3) kotlinx.coroutines.delay(700L * attempt)
+                }
             }
         }
     }

@@ -1,6 +1,7 @@
 package com.maks.igbot.ui.accounts
 
 import android.content.Context
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -158,7 +159,9 @@ fun CommentsScreen(context: Context, onBack: () -> Unit) {
                         c = c,
                         busy = c.id in state.busyIds,
                         enabled = !busy && !noReplies,
-                        onReply = { CommentsRepository.replyOne(context, c) }
+                        onReply = { CommentsRepository.replyOne(context, c) },
+                        onOpenProfile = { openInstagramProfile(context, c.username) },
+                        onOpenPost = { openInstagramPost(context, c.code, c.kind, c.id) }
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
                 }
@@ -168,23 +171,40 @@ fun CommentsScreen(context: Context, onBack: () -> Unit) {
 }
 
 @Composable
-private fun CommentRow(c: IgComment, busy: Boolean, enabled: Boolean, onReply: () -> Unit) {
+private fun CommentRow(
+    c: IgComment,
+    busy: Boolean,
+    enabled: Boolean,
+    onReply: () -> Unit,
+    onOpenProfile: () -> Unit,
+    onOpenPost: () -> Unit
+) {
     Row(modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalAlignment = Alignment.Top) {
-        AccountAvatar(
-            url = c.picUrl,
-            letter = c.username.firstOrNull()?.uppercase() ?: "?",
-            size = 40.dp
-        )
+        // фото й нікнейм відкривають профіль в Instagram, текст коментаря — пост із цим коментарем
+        Box(modifier = Modifier.clickable { onOpenProfile() }) {
+            AccountAvatar(
+                url = c.picUrl,
+                letter = c.username.firstOrNull()?.uppercase() ?: "?",
+                size = 40.dp
+            )
+        }
         Spacer(Modifier.width(10.dp))
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(
                 c.username,
+                modifier = Modifier.clickable { onOpenProfile() },
                 fontWeight = FontWeight.Bold,
                 fontSize = 14.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            Text(c.text, fontSize = 14.sp, maxLines = 6, overflow = TextOverflow.Ellipsis)
+            Text(
+                if (c.text.isBlank()) "(без тексту)" else c.text,
+                modifier = Modifier.clickable { onOpenPost() },
+                fontSize = 14.sp,
+                maxLines = 6,
+                overflow = TextOverflow.Ellipsis
+            )
             Text(agoText(c.ts), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         Spacer(Modifier.width(8.dp))

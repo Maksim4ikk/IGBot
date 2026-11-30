@@ -1,11 +1,12 @@
 """Коментарі основного акаунта: список без відповіді, заготовлені відповіді, відповідь на коментар.
 
-Читання: спершу пробуємо HTTP-клієнт із сесією основного акаунта (пости, коментарі, відповіді під коментарями).
-Багато акаунтів Instagram віддає такі запити як HTML/404 — тоді (і кілька годин потім, щоб не наганяти запитів)
-читаємо через WebView (com.maks.igbot.web.WebComments): сторінку профілю з прокруткою й сторінку коментарів кожного
-поста з розгортанням «переглянути відповіді». Відповідь на коментар теж пише WebView: відкриває сторінку коментарів,
-натискає «Відповісти», вставляє текст і «Опублікувати» — як людина, так само працює лайк. Лише якщо на сторінці не
-знайшлося коментаря чи кнопок, відповідь надсилається HTTP-запитом.
+Читання: пости, коментарі та відповіді під коментарями беремо з API через HTTP-клієнт основного акаунта
+(WebInstaClient._req сам пробує інший X-IG-App-ID і, якщо Instagram віддає HTML, той самий запит усередині WebView).
+Якщо JSON усе одно не вдалось отримати — читаємо сторінки у WebView (com.maks.igbot.web.WebComments): сторінку
+профілю з прокруткою й сторінку коментарів кожного поста з розгортанням «переглянути відповіді».
+Відповідь: POST /web/comments/<media>/add/ із replied_to_comment_id — це гілка саме під цим коментарем. Лише якщо
+API недоступний, відповідь пише WebView: натискає «Відповісти» під коментарем і публікує тільки після того, як
+Instagram увімкнув режим відповіді (інакше вийшов би звичайний коментар під постом).
 
 Усі публічні функції повертають JSON-рядок — їх викликає Kotlin через CommentsRepository.
 """
@@ -129,13 +130,6 @@ def _next_reply(replies: list[str]) -> str:
 
 
 # ── пости акаунта ───────────────────────────────────────────────────
-def _pk_of(code: str) -> int:
-    try:
-        return shortcode_to_pk(code)
-    except ValueError:
-        return -1
-
-
 def _ua(cfg: Settings) -> str:
     return (cfg.web_user_agent or "").strip()
 
@@ -186,46 +180,55 @@ def _web_posts(cl, cfg: Settings, username: str):
     return posts, bool(res.get("complete"))
 
 
+def _feed_posts(cl, base_url: str, posts: list) -> None:
+    """Додає в posts усі пости за адресою стрічки (сторінками). Кидає ApiError / UserNotFound / PleaseWaitFewMinutes;
+    те, що встигли прочитати, лишається в posts."""
+    max_id = ""
+    for _ in range(MAX_POST_PAGES):
+        url = base_url + (f"&max_id={quote(str(max_id), safe='')}" if max_id else "")
+        data = cl._req("GET", url, context="мої пости", quiet_html=True)
+        items = data.get("items") or []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            code = str(it.get("code") or "")
+            pk = str(it.get("pk") or str(it.get("id") or "").split("_")[0])
+            if not code or not pk.isdigit():
+                continue
+            posts.append({
+                "pk": pk, "code": code,
+                "k": "reel" if it.get("product_type") == "clips" else "p",
+                "cc": int(it.get("comment_count") or 0),
+            })
+        PROGRESS.update(phase="Пости", done=len(posts), total=0)
+        max_id = data.get("next_max_id") or ""
+        if not items or not max_id or data.get("more_available") is False:
+            break
+
+
 def _list_posts(cl, uid: str, username: str, cfg: Settings, use_http: bool = True):
     """Пости акаунта, нові першими: (список [{"pk","code","k","cc"}], повний_список, примітка, http_не_спрацював).
-    cc — лічильник коментарів (-1, якщо невідомий). Спершу HTTP-стрічка (дає лічильники, тож незмінені пости
-    не перечитуємо); якщо Instagram її не віддає — сторінка профілю у WebView."""
-    posts: list[dict] = []
+    cc — лічильник коментарів (-1, якщо невідомий). Спершу API-стрічка (дає лічильники, тож незмінені пости
+    не перечитуємо): за id, потім за нікнеймом; якщо Instagram її не віддає — сторінка профілю у WebView."""
     http_failed = False
     if use_http:
-        err = ""
-        max_id = ""
-        try:
-            for _ in range(MAX_POST_PAGES):
-                url = f"{cl.API}/feed/user/{uid}/?count={FEED_PAGE}"
-                if max_id:
-                    url += f"&max_id={quote(str(max_id), safe='')}"
-                data = cl._req("GET", url, context="мої пости", quiet_html=True)
-                items = data.get("items") or []
-                for it in items:
-                    if not isinstance(it, dict):
-                        continue
-                    code = str(it.get("code") or "")
-                    pk = str(it.get("pk") or str(it.get("id") or "").split("_")[0])
-                    if not code or not pk.isdigit():
-                        continue
-                    posts.append({
-                        "pk": pk, "code": code,
-                        "k": "reel" if it.get("product_type") == "clips" else "p",
-                        "cc": int(it.get("comment_count") or 0),
-                    })
-                PROGRESS.update(phase="Пости", done=len(posts), total=0)
-                max_id = data.get("next_max_id") or ""
-                if not items or not max_id or data.get("more_available") is False:
-                    break
-            return posts, True, "", False
-        except (ApiError, UserNotFound, PleaseWaitFewMinutes) as e:
-            err = str(e)[:120]
-            http_failed = True
-        if posts:  # частину стрічки отримали — працюємо з нею, але список вважаємо неповним
-            log.info("[Коментарі] Стрічку постів отримано частково (%d): %s", len(posts), err)
-            return posts, False, f"список постів неповний ({err})", True
-        log.info("[Коментарі] Стрічку постів через API не отримано (%s) — читаю сторінку профілю у WebView", err)
+        errs: list[str] = []
+        for base in (f"{cl.API}/feed/user/{uid}/?count={FEED_PAGE}",
+                     f"{cl.API}/feed/user/{username}/username/?count={FEED_PAGE}"):
+            posts: list[dict] = []
+            try:
+                _feed_posts(cl, base, posts)
+                return posts, True, "", False
+            except (ApiError, UserNotFound, PleaseWaitFewMinutes) as e:
+                errs.append(str(e)[:110])
+                if posts:  # частину стрічки отримали — працюємо з нею, але список вважаємо неповним
+                    log.info("[Коментарі] Стрічку постів отримано частково (%d): %s", len(posts), errs[-1])
+                    return posts, False, f"список постів неповний ({errs[-1]})", True
+                if isinstance(e, PleaseWaitFewMinutes):
+                    break  # 429 — другий варіант адреси не пробуємо
+        http_failed = True
+        log.info("[Коментарі] Стрічку постів через API не отримано (%s) — читаю сторінку профілю у WebView",
+                 "; ".join(errs))
     PROGRESS.update(phase="Пости (сторінка профілю)", done=0, total=0)
     posts, complete = _web_posts(cl, cfg, username)
     note = "" if complete else "Instagram підвантажив не всі пости зі сторінки профілю — решта перевіриться пізніше"
@@ -275,15 +278,35 @@ def _has_my_reply(cl, media_pk: str, c: dict, my_uid: str) -> bool:
     return any(_uid_of(x) == my_uid for x in (data.get("child_comments") or []) if isinstance(x, dict))
 
 
+_MENTION_RE = re.compile(r"^\s*@([A-Za-z0-9._]{1,30})")
+
+
+def _mention_of(text: str) -> str:
+    m = _MENTION_RE.match(text or "")
+    return m.group(1).lower() if m else ""
+
+
 def _scan_post(cl, my_uid: str, post: dict, replied: set):
     """Коментарі верхнього рівня одного поста, на які власник ще не відповів.
-    Повертає (записи, скільки коментарів не вдалося перевірити)."""
+    Повертає (записи, скільки коментарів не вдалося перевірити).
+    Відповіддю вважаємо і звичайний коментар власника під постом, що починається з @нік автора (так виглядають
+    відповіді, надіслані не гілкою) і новіший за коментар."""
     out, unknown = [], 0
-    for c in _fetch_comments(cl, post["pk"]):
+    raw = _fetch_comments(cl, post["pk"])
+    soft: dict = {}
+    for c in raw:
+        if _uid_of(c) == my_uid:
+            who = _mention_of(str(c.get("text") or ""))
+            if who:
+                soft[who] = max(soft.get(who, 0), int(c.get("created_at_utc") or c.get("created_at") or 0))
+    for c in raw:
         cid = str(c.get("pk") or c.get("id") or "")
         u = c.get("user") if isinstance(c.get("user"), dict) else {}
         uname = str(u.get("username") or "")
         if not cid or not uname or _uid_of(c) == my_uid or cid in replied:
+            continue
+        ts = int(c.get("created_at_utc") or c.get("created_at") or 0)
+        if soft.get(uname.lower(), -1) >= ts:
             continue
         try:
             answered = _has_my_reply(cl, post["pk"], c, my_uid)
@@ -295,8 +318,7 @@ def _scan_post(cl, my_uid: str, post: dict, replied: set):
         out.append({
             "id": cid, "pk": post["pk"], "code": post["code"], "k": post["k"],
             "user": uname, "pic": str(u.get("profile_pic_url") or ""),
-            "text": str(c.get("text") or ""),
-            "ts": int(c.get("created_at_utc") or c.get("created_at") or 0),
+            "text": str(c.get("text") or ""), "ts": ts,
         })
     return out, unknown
 
@@ -311,19 +333,26 @@ def _scan_post_web(cl, cfg: Settings, me: str, post: dict, replied: set):
     if status != "ok":
         raise ApiError(f"WebView: {status} {str(res.get('detail', ''))[:140]}")
     out, unknown = [], 0
-    for c in res.get("comments") or []:
-        if not isinstance(c, dict):
-            continue
+    comments = [c for c in (res.get("comments") or []) if isinstance(c, dict)]
+    soft: dict = {}
+    for c in comments:  # власні звичайні коментарі з @нік — теж відповіді
+        if c.get("own"):
+            who = _mention_of(str(c.get("text") or ""))
+            if who:
+                soft[who] = max(soft.get(who, 0), int(c.get("ts") or 0))
+    for c in comments:
         cid, user = str(c.get("id") or ""), str(c.get("user") or "")
         if not cid or not user or c.get("own") or c.get("answered") or cid in replied:
+            continue
+        ts = int(c.get("ts") or 0)
+        if soft.get(user.lower(), -1) >= ts > 0:
             continue
         if c.get("collapsed"):
             unknown += 1  # відповіді не вдалося розгорнути — не знаємо, чи відповідали
             continue
         out.append({
             "id": cid, "pk": post["pk"], "code": post["code"], "k": post["k"],
-            "user": user, "pic": str(c.get("pic") or ""), "text": str(c.get("text") or ""),
-            "ts": int(c.get("ts") or 0),
+            "user": user, "pic": str(c.get("pic") or ""), "text": str(c.get("text") or ""), "ts": ts,
         })
     return out, unknown
 
@@ -477,7 +506,8 @@ def _web_reply(cl, cfg: Settings, code: str, kind: str, comment_id: str, usernam
 
 
 def _api_reply(cl, media_pk: str, comment_id: str, full_text: str, who: str) -> dict:
-    """Запасний шлях: той самий запит, що робить сайт (HTTP-клієнт із сесією акаунта)."""
+    """Відповідь гілкою під коментарем: той самий запит, що робить сайт (replied_to_comment_id = id коментаря).
+    Повертає {"status": ok | rate_limited | blocked | login | unavailable | error, "detail": ...}."""
     try:
         data = cl._req(
             "POST", f"{cl.API}/web/comments/{media_pk}/add/",
@@ -495,7 +525,10 @@ def _api_reply(cl, media_pk: str, comment_id: str, full_text: str, who: str) -> 
     except LoginRequired as e:
         return {"status": "login", "detail": str(e)}
     except (ApiError, UserNotFound) as e:
-        return {"status": "error", "detail": str(e)}
+        msg = str(e)
+        # HTML / 404 маршруту — нічого не опубліковано, можна пробувати інший шлях; решта — остаточна помилка
+        return {"status": "unavailable" if (isinstance(e, UserNotFound) or "Не-JSON" in msg) else "error",
+                "detail": msg}
 
 
 def _mark_replied(username: str, comment_id: str, media_pk: str) -> None:
@@ -518,7 +551,7 @@ def _mark_replied(username: str, comment_id: str, media_pk: str) -> None:
 def comment_reply(comment_id: str, media_pk: str, code: str, kind: str, username: str, text: str = "") -> str:
     """Відповісти на ОДИН коментар випадковою заготовкою.
     Повертає {"status": ok | no_replies | blocked | rate_limited | login | unconfirmed | error, "detail": ..., "reply": ...}.
-    Спершу відповідь пише WebView; лише якщо там не знайшлося коментаря чи кнопок — HTTP-запит."""
+    Спершу API (відповідь гілкою під цим коментарем); лише якщо API недоступний — сторінка у WebView."""
     who = f"@{(username or '').strip().lstrip('@')}"
     try:
         replies = _load_replies()
@@ -531,24 +564,25 @@ def comment_reply(comment_id: str, media_pk: str, code: str, kind: str, username
         reply = _next_reply(replies)
         snippet = re.sub(r"\s+", " ", text or "").strip()[:SNIPPET_LEN]
 
-        res = _web_reply(cl, cfg, code, kind, comment_id, username, snippet, reply)
-        status, detail = str(res.get("status", "error")), str(res.get("detail", ""))
-        if status == "ok":
-            out = {"status": "ok", "detail": ""}
-        elif status in ("blocked", "login"):
-            out = {"status": status, "detail": detail}
-        elif status == "not_confirmed":  # клікнули «Опублікувати», але публікацію не підтверджено — не повторюємо
-            out = {"status": "unconfirmed", "detail": detail}
-        elif status in ("no_button", "timeout"):
-            log.info("[Коментарі] %s: на сторінці не вдалося відповісти (%s: %s), пробую через API",
-                     who, status, detail[:200])
-            out = _api_reply(cl, media_pk, comment_id, f"@{username} {reply}", who)
-        else:
-            out = {"status": "error", "detail": f"{status}: {detail}"[:300]}
+        out = _api_reply(cl, media_pk, comment_id, f"@{username} {reply}", who)
+        if out["status"] == "unavailable":
+            log.info("[Коментарі] %s: API відповіді недоступний (%s) — пробую через сторінку у WebView",
+                     who, out["detail"][:160])
+            res = _web_reply(cl, cfg, code, kind, comment_id, username, snippet, reply)
+            status, detail = str(res.get("status", "error")), str(res.get("detail", ""))
+            if status == "ok":
+                out = {"status": "ok", "detail": "web"}
+            elif status in ("blocked", "login"):
+                out = {"status": status, "detail": detail}
+            elif status == "not_confirmed":  # клікнули «Опублікувати», але публікацію не підтверджено — не повторюємо
+                out = {"status": "unconfirmed", "detail": detail}
+            else:
+                out = {"status": "error", "detail": f"API: {out['detail'][:90]}; сторінка: {status}: {detail}"[:320]}
 
         if out["status"] == "ok":
             _mark_replied(me, comment_id, media_pk)
-            log.info("[Коментарі] Відповідь %s: «%s»%s", who, reply[:80], " (через API)" if out["detail"] == "api" else "")
+            log.info("[Коментарі] Відповідь %s: «%s» (%s)", who, reply[:80],
+                     "гілкою через API" if out["detail"] == "api" else "через сторінку")
         else:
             log.warning("[Коментарі] Відповідь %s: %s (%s)", who, out["status"], out["detail"])
         out["reply"] = reply
