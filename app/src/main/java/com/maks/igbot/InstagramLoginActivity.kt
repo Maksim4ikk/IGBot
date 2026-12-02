@@ -5,6 +5,7 @@ import com.maks.igbot.data.BotEngine
 
 
 import android.annotation.SuppressLint
+import androidx.annotation.Keep
 import android.content.Intent
 import android.os.Bundle
 import android.view.ViewGroup
@@ -112,6 +113,7 @@ private suspend fun clearWebData() = suspendCancellableCoroutine<Unit> { cont ->
  * Міст JavaScript -> Kotlin. Клас публічний, а метод має @JavascriptInterface,
  * інакше WebView не побачить його.
  */
+@Keep
 class UsernameBridge {
     @Volatile
     var pending: CompletableDeferred<String>? = null
@@ -195,7 +197,7 @@ private suspend fun findUsernameInDom(webView: WebView): String {
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
-@SuppressLint("SetJavaScriptEnabled")
+@SuppressLint("SetJavaScriptEnabled", "JavascriptInterface", "AddJavascriptInterface")
 @Composable
 private fun LoginScreen(kind: String, onClose: () -> Unit, onDone: (String) -> Unit) {
     val context = LocalContext.current
@@ -206,7 +208,7 @@ private fun LoginScreen(kind: String, onClose: () -> Unit, onDone: (String) -> U
     var attempt by remember { mutableIntStateOf(0) }
 
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
-    val bridge = remember { UsernameBridge() }
+    val bridge: UsernameBridge = remember { UsernameBridge() }
 
     // Звичайний мобільний Chrome UA (без "wv"), щоб Instagram не мав зайвих підозр.
     // Цей самий UA зберігається в налаштуваннях, бо sessionid прив'язаний до User-Agent.

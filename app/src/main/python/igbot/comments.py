@@ -42,6 +42,10 @@ SNIPPET_LEN = 60          # початок тексту коментаря дл�
 HTTP_RETRY_AFTER = 6 * 3600   # після невдачі HTTP-читання стільки секунд одразу читаємо через WebView
 MAX_WEB_POSTS = 400           # скільки постів максимум збирає WebView зі сторінки профілю
 WEB_READ_PAUSE = (1.0, 3.0)   # пауза між сторінками постів у WebView
+# Відповідь «через сторінку» (коли API недоступний) за замовчуванням вимкнена: без API сторінка могла опублікувати
+# звичайний коментар під постом замість відповіді. Вмикайте, лише якщо в журналі видно, що охоронець (guard.js)
+# працює: рядок «публікацію зупинено» замість звичайного коментаря.
+ALLOW_PAGE_REPLY = False
 
 _LOCK = threading.Lock()           # короткий захист файлів
 _REFRESH_LOCK = threading.Lock()   # одне оновлення за раз
@@ -324,8 +328,8 @@ def _scan_post(cl, my_uid: str, post: dict, replied: set):
 
 
 def _scan_post_web(cl, cfg: Settings, me: str, post: dict, replied: set):
-    """Те саме, що _scan_post, але читає сторінку коментарів у WebView (коли HTTP-API віддає HTML).
-    Повертає (записи, скільки коментарів не вдалося перевірити). ApiError — сторінка не відрисувалась."""
+    """Те саме, що _scan_post, але читає сторінку коментарів у WebView (коли API не віддає JSON).
+    Повертає (записи, скільки коментарів не вдалося перевірити, діагностика). ApiError — сторінка не відрисувалась."""
     res = _web_call("readComments", post["code"], post["k"], me, _ua(cfg), _cookies_json(cl))
     status = str(res.get("status", "error"))
     if status == "login":
@@ -354,7 +358,7 @@ def _scan_post_web(cl, cfg: Settings, me: str, post: dict, replied: set):
             "id": cid, "pk": post["pk"], "code": post["code"], "k": post["k"],
             "user": user, "pic": str(c.get("pic") or ""), "text": str(c.get("text") or ""), "ts": ts,
         })
-    return out, unknown
+    return out, unknown, "WebView: " + str(res.get("diag") or f"{len(comments)} коментарів на сторінці")
 
 
 # ── список без відповіді (кеш) ───────────────────────────────────────
@@ -401,10 +405,14 @@ def comments_refresh() -> str:
             old_by_post.setdefault(str(c.get("pk")), []).append(c)
 
         now = time.time()
-        old_web_only = float(cache.get("web_only_until") or 0)
-        web_only = old_web_only > now  # недавно HTTP-читання не спрацювало — одразу йдемо через WebView
-        posts, full, note, http_failed = _list_posts(cl, uid, username, cfg, use_http=not web_only)
-        use_http = not web_only and not http_failed
+        old_feed_dead = float(cache.get("feed_dead_until") or 0)
+        old_comments_dead = float(cache.get("comments_dead_until") or 0)
+        feed_skipped = old_feed_dead > now        # стрічка нещодавно не віддалась — одразу беремо сторінку профілю
+        comments_skipped = old_comments_dead > now  # коментарі нещодавно не віддались — одразу читаємо сторінки постів
+        posts, full, note, feed_failed = _list_posts(cl, uid, username, cfg, use_http=not feed_skipped)
+        use_http = not comments_skipped
+        comments_failed = False
+        comments_http_ok = False
         warnings = [note] if note else []
 
         new_posts: dict = {}
@@ -441,12 +449,14 @@ def comments_refresh() -> str:
                 if use_http:
                     try:
                         found, unknown = _scan_post(cl, uid, p, replied_set)
+                        diag = "API"
+                        comments_http_ok = True
                     except (ApiError, UserNotFound, PleaseWaitFewMinutes) as e:
-                        use_http, http_failed = False, True
+                        use_http, comments_failed = False, True
                         log.info("[Коментарі] API коментарів не віддає (%s) — далі читаю сторінки постів у WebView",
-                                 str(e)[:100])
+                                 str(e)[:110])
                 if found is None:
-                    found, unknown = _scan_post_web(cl, cfg, username, p, replied_set)
+                    found, unknown, diag = _scan_post_web(cl, cfg, username, p, replied_set)
                     if i < len(todo):
                         time.sleep(random.uniform(*WEB_READ_PAUSE))
             except (ApiError, UserNotFound) as e:  # у т.ч. сторінка коментарів не відрисувалась
@@ -458,7 +468,7 @@ def comments_refresh() -> str:
             new_comments.extend(found)
             unknown_total += unknown
             PROGRESS.update(done=i)
-            log.info("[Коментарі] Пост %d/%d (%s): без відповіді %d", i, len(todo), p["code"], len(found))
+            log.info("[Коментарі] Пост %d/%d (%s): без відповіді %d (%s)", i, len(todo), p["code"], len(found), diag)
         if failed:
             warnings.append(f"не вдалося прочитати коментарі під {failed} постами")
         if unknown_total:
@@ -484,7 +494,9 @@ def comments_refresh() -> str:
                 "comments": [c for c in uniq if str(c.get("id")) not in replied_set],
                 "replied": replied[-REPLIED_KEEP:],
                 "warning": "; ".join(warnings),
-                "web_only_until": (now + HTTP_RETRY_AFTER) if http_failed else (old_web_only if old_web_only > now else 0),
+                "feed_dead_until": (now + HTTP_RETRY_AFTER) if feed_failed else (old_feed_dead if feed_skipped else 0),
+                "comments_dead_until": (now + HTTP_RETRY_AFTER) if comments_failed else (
+                    old_comments_dead if (comments_skipped and not comments_http_ok) else 0),
             })
         log.info("[Коментарі] @%s: коментарів без відповіді %d%s", username, len(uniq),
                  f" (увага: {'; '.join(warnings)})" if warnings else "")
@@ -565,7 +577,11 @@ def comment_reply(comment_id: str, media_pk: str, code: str, kind: str, username
         snippet = re.sub(r"\s+", " ", text or "").strip()[:SNIPPET_LEN]
 
         out = _api_reply(cl, media_pk, comment_id, f"@{username} {reply}", who)
-        if out["status"] == "unavailable":
+        if out["status"] == "unavailable" and not ALLOW_PAGE_REPLY:
+            out = {"status": "error", "detail": f"API відповіді недоступний ({out['detail'][:110]}). Відповідь через "
+                                                 "сторінку вимкнена: без API вона могла б вийти звичайним коментарем "
+                                                 "під постом (comments.py: ALLOW_PAGE_REPLY)"}
+        elif out["status"] == "unavailable":
             log.info("[Коментарі] %s: API відповіді недоступний (%s) — пробую через сторінку у WebView",
                      who, out["detail"][:160])
             res = _web_reply(cl, cfg, code, kind, comment_id, username, snippet, reply)

@@ -3,6 +3,7 @@ package com.maks.igbot.web
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
@@ -34,6 +35,18 @@ object WebComments {
     private const val MAX_READ_ROUNDS = 90
     private var fetchWv: android.webkit.WebView? = null
     private var fetchSid = ""
+    private var fetchMode = ""
+
+    /** Настільний User-Agent: частина REST-маршрутів Instagram (стрічка постів, коментарі, web_profile_info) віддає
+     *  JSON лише йому, а мобільному — HTML зі сторінкою 404. Саме тому запити з мобільним UA «не працювали». */
+    private const val DESKTOP_UA =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    private val DESKTOP_FIRST = listOf(
+        "/api/v1/feed/", "/api/v1/users/web_profile_info", "/api/v1/media/", "/api/v1/web/",
+        "/api/v1/accounts/", "/api/v1/discover/"
+    )
+    private var desktopWorks = false
+    private val uaPref = HashMap<String, String>() // ключ маршруту -> "d" | "m": який UA вже віддавав JSON
     private const val SCROLL_DOWN = "window.scrollTo(0, document.documentElement.scrollHeight || document.body.scrollHeight); 'ok'"
 
     /** kind = "p" | "reel" (від цього залежить адреса сторінки коментарів). Блокує потік Python до кінця. */
@@ -74,7 +87,13 @@ object WebComments {
     @JvmStatic
     fun request(
         method: String, path: String, body: String, userAgent: String, cookiesJson: String, uid: String, prefer: String
-    ): String = guarded { doRequest(method, path, body, userAgent, cookiesJson, uid, prefer) }
+    ): String = guarded {
+        try {
+            doRequest(method, path, body, userAgent, cookiesJson, uid, prefer)
+        } finally {
+            restoreUa(userAgent)
+        }
+    }
 
     private fun guarded(block: suspend () -> String): String =
         try {
@@ -161,6 +180,10 @@ object WebComments {
         }
         if (!engaged) return result("no_button", "режим відповіді не ввімкнувся — звичайний коментар не публікую: ${detail(st)}")
 
+        // 2c) Охоронець: запит на публікацію піде лише якщо містить id цього коментаря (відповідь гілкою),
+        // звичайний коментар під постом сторінка не відправить узагалі.
+        WebSession.evalJs(wv, CommentScripts.build(cfg, CommentScripts.GUARD))
+
         // 3) текст у полі коментаря (Instagram сам ставить туди @нік)
         val fill = CommentScripts.build(cfg, CommentScripts.FILL)
         var filled = false
@@ -192,8 +215,13 @@ object WebComments {
 
         // 5) успіх — поле очистилось після публікації
         val stateJs = CommentScripts.build(cfg, CommentScripts.STATE)
+        val guardJs = CommentScripts.build(cfg, CommentScripts.GUARDLOG)
         for (i in 1..12) {
             delay(1000L)
+            val g = WebSession.evalJson(wv, guardJs)
+            if (g.optBoolean("blocked")) {
+                return result("no_button", "публікацію зупинено: запит не є відповіддю на коментар (${detail(g)})")
+            }
             st = WebSession.evalJson(wv, stateJs)
             if (st.optBoolean("done")) {
                 delay(Random.nextLong(800L, 1600L))
@@ -210,40 +238,62 @@ object WebComments {
             ""
         }
 
-    private suspend fun doRequest(
-        method: String, path: String, body: String, ua: String, cookiesJson: String, uid: String, prefer: String
-    ): String {
-        val m = method.uppercase()
-        if (m != "GET" && m != "POST") return result("error", "метод $m не підтримується")
-        if (!path.startsWith("/api/") && !path.startsWith("/graphql/")) return result("error", "шлях має починатись з /api/: $path")
-        val sid = sidOf(cookiesJson)
+    private fun routeKey(path: String): String = path.substringBefore('?').replace(Regex("\\d{5,}"), "#")
 
-        // Сторінка Instagram, відкрита для цього акаунта, підходить для кількох запитів поспіль.
+    private fun looksJson(text: String): Boolean {
+        val t = text.trimStart()
+        return t.startsWith("{") || t.startsWith("[")
+    }
+
+    private fun uaMismatch(text: String): Boolean = text.contains("useragent mismatch", ignoreCase = true)
+
+    /** Один запит у сторінці Instagram із заданим UA; сторінка перевикористовується, поки UA й акаунт збігаються. */
+    private suspend fun fetchOnce(
+        mode: String, useUa: String, m: String, path: String, body: String,
+        cookiesJson: String, uid: String, prefer: String
+    ): JSONObject {
+        val sid = sidOf(cookiesJson)
         var page = fetchWv
         var ready = false
-        if (page != null && sid.isNotEmpty() && sid == fetchSid) {
+        if (page != null && sid.isNotEmpty() && sid == fetchSid && fetchMode == mode) {
             val probe = try {
                 WebSession.evalJson(
                     page,
                     "JSON.stringify({o: location.origin, c: document.cookie.indexOf('ds_user_id=' + " +
-                        JSONObject.quote(uid) + ") >= 0})"
+                        JSONObject.quote(uid) + ") >= 0, u: navigator.userAgent})"
                 )
             } catch (e: Exception) {
                 JSONObject()
             }
-            ready = probe.optString("o") == BASE && probe.optBoolean("c")
+            ready = probe.optString("o") == BASE && probe.optBoolean("c") &&
+                probe.optString("u").startsWith(useUa.take(30))
         }
         if (!ready) {
-            page = WebSession.open("$BASE/", ua, cookiesJson)
-                ?: return result("timeout", "Instagram не завантажився за 30 с")
+            page = WebSession.open("$BASE/", useUa, cookiesJson)
+                ?: return fail("timeout", "Instagram не завантажився за 30 с")
             fetchWv = page
             fetchSid = sid
+            fetchMode = mode
             delay(2500L) // дати SPA завантажитись: звідти беремо www-claim і налаштування
+            // UA мав застосуватись у WebSession.open; якщо ні — виставляємо самі й перезавантажуємо
+            val now = try {
+                WebSession.evalJson(page, "JSON.stringify({u: navigator.userAgent})").optString("u")
+            } catch (e: Exception) {
+                ""
+            }
+            if (!now.startsWith(useUa.take(30))) {
+                val wv0 = page
+                withContext(Dispatchers.Main) {
+                    wv0.settings.userAgentString = useUa
+                    wv0.loadUrl("$BASE/")
+                }
+                delay(4500L)
+            }
         }
-        val wv = page ?: return result("timeout", "WebView недоступний")
+        val wv = page ?: return fail("timeout", "WebView недоступний")
 
         val cfg = JSONObject().put("m", m).put("p", path).put("b", body).put("prefer", prefer)
-            .put("mobile", ua.contains("Mobile", ignoreCase = true))
+            .put("mobile", mode == "m" && useUa.contains("Mobile", ignoreCase = true))
         WebSession.evalJs(wv, CommentScripts.build(cfg, CommentScripts.FETCH))
         var st = JSONObject()
         var waited = 0
@@ -253,7 +303,7 @@ object WebComments {
             st = WebSession.evalJson(wv, "JSON.stringify(window.__igbF || {pending: true})")
             if (!st.optBoolean("pending")) break
         }
-        if (st.optBoolean("pending") || st.length() == 0) return result("timeout", "відповідь на запит не прийшла за 45 с")
+        if (st.optBoolean("pending") || st.length() == 0) return fail("timeout", "відповідь на запит не прийшла за 45 с")
         return JSONObject()
             .put("ok", true)
             .put("status", st.optInt("status"))
@@ -261,7 +311,57 @@ object WebComments {
             .put("text", clean(st.optString("text")))
             .put("appId", clean(st.optString("appId")))
             .put("note", clean(st.optString("note")))
-            .toString()
+    }
+
+    private suspend fun doRequest(
+        method: String, path: String, body: String, ua: String, cookiesJson: String, uid: String, prefer: String
+    ): String {
+        val m = method.uppercase()
+        if (m != "GET" && m != "POST") return result("error", "метод $m не підтримується")
+        if (!path.startsWith("/api/") && !path.startsWith("/graphql/")) return result("error", "шлях має починатись з /api/: $path")
+
+        // Порядок UA: той, що вже віддавав JSON для цього маршруту; інакше — настільний для «настільних» маршрутів
+        // (або якщо він хоч раз спрацював), інакше мобільний. Якщо перший не дав JSON — пробуємо другий.
+        val key = routeKey(path)
+        val pref = uaPref[key]
+        val desktopFirst = pref == "d" || (pref != "m" && (desktopWorks || DESKTOP_FIRST.any { path.startsWith(it) }))
+        val order = if (desktopFirst) listOf("d", "m") else listOf("m", "d")
+        val notes = ArrayList<String>()
+        var last = JSONObject()
+        for (mode in order) {
+            val r = fetchOnce(mode, if (mode == "d") DESKTOP_UA else ua, m, path, body, cookiesJson, uid, prefer)
+            if (!r.optBoolean("ok")) {
+                notes.add("$mode:${r.optString("status")}")
+                last = r
+                continue
+            }
+            val text = r.optString("text")
+            val status = r.optInt("status")
+            if (looksJson(text) && !(status >= 400 && uaMismatch(text))) {
+                uaPref[key] = mode
+                if (mode == "d") desktopWorks = true
+                return r.put("ua", mode).toString()
+            }
+            val kind = if (looksJson(text)) "json" else "html"
+            notes.add("$mode:$status/$kind")
+            last = r
+        }
+        // жоден UA не дав JSON: короткий підсумок для журналу
+        last.put("ua", "")
+        last.put("note", notes.joinToString(" | "))
+        if (!last.optBoolean("ok")) last.put("detail", notes.joinToString(" | ") + " " + last.optString("detail"))
+        return last.toString()
+    }
+
+    /** Після настільного запиту повертаємо WebView звичний User-Agent (діє на наступну навігацію) — щоб воркер і парсер
+     *  далі відкривали сторінки так, як завжди. */
+    private suspend fun restoreUa(ua: String) {
+        val w = fetchWv ?: return
+        try {
+            withContext(Dispatchers.Main) { w.settings.userAgentString = ua }
+        } catch (e: Exception) {
+            // не критично
+        }
     }
 
     private suspend fun doListPosts(username: String, maxPosts: Int, ua: String, cookiesJson: String): String {
@@ -314,6 +414,8 @@ object WebComments {
 
         var st = JSONObject()
         var rendered = false
+        var rounds = 0
+        var clicks = 0
         var wv: android.webkit.WebView? = null
         // для рілсів спершу /reel/…, а якщо така сторінка не відрисувалась — звичайна /p/…
         for (seg in if (kind == "reel") listOf("reel", "p") else listOf("p")) {
@@ -322,8 +424,10 @@ object WebComments {
             var last = -1
             var stagnant = 0
             for (round in 1..MAX_READ_ROUNDS) {
+                rounds++
                 delay(if (round == 1) 2500L else 1400L)
                 st = WebSession.evalJson(wv, expand)
+                clicks += st.optInt("clicked", 0)
                 if (st.optString("status") == "login") return result("login", detail(st))
                 if (st.optBoolean("rendered")) rendered = true
                 val count = st.optInt("count", 0)
@@ -370,13 +474,24 @@ object WebComments {
             .put("detail", "")
             .put("comments", out)
             .put("pending", st.optInt("pending", 0))
+            .put(
+                "diag",
+                clean(
+                    "rounds=$rounds clicks=$clicks count=${st.optInt("count")} top=${st.optInt("top")} " +
+                        "times=${st.optInt("times")} vis=${st.optString("vis")} vp=${st.optString("vp")} " +
+                        "sh=${st.optString("sh")} tail=${st.optString("tail")}"
+                )
+            )
             .toString()
     }
 
     private fun detail(st: JSONObject): String =
-        listOf("status", "how", "title", "path", "count", "top", "times", "rendered", "pending", "hasReply", "hasInput", "engaged", "user", "ph", "labels", "val", "value", "err")
+        listOf("status", "how", "title", "path", "count", "top", "times", "rendered", "pending", "hasReply", "hasInput", "engaged", "user", "ph", "seen", "okCount", "url", "keys", "labels", "val", "value", "err")
             .mapNotNull { k -> st.optString(k).takeIf { it.isNotEmpty() }?.let { "$k=$it" } }
             .joinToString(" ")
+
+    private fun fail(status: String, detail: String): JSONObject =
+        JSONObject().put("status", status).put("detail", clean(detail))
 
     private fun result(status: String, detail: String): String =
         JSONObject().put("status", status).put("detail", clean(detail)).toString()
@@ -691,6 +806,13 @@ for (var k = 0; k < links.length; k++) {
   if (!ids[key]) { ids[key] = 1; n++; }
   if (!m[2] && !top[m[1]]) { top[m[1]] = 1; nt++; }
 }
+var se = document.scrollingElement || document.documentElement;
+var tail = [], allb = document.querySelectorAll('button, [role="button"]');
+for (var q = Math.max(0, allb.length - 6); q < allb.length; q++) { var lb = norm(txt(allb[q])).slice(0, 18); if (lb) tail.push(lb); }
+res.vis = document.visibilityState;
+res.vp = window.innerWidth + 'x' + window.innerHeight;
+res.sh = se.scrollHeight + '/' + se.clientHeight;
+res.tail = tail.join('|');
 res.status = 'ok';
 res.clicked = clicked;
 res.pending = pending;
@@ -845,6 +967,65 @@ var banner = /replying to|відповідь для|відповідаєте|в�
 res.engaged = byValue || byPlaceholder || banner;
 res.status = 'state';
 return JSON.stringify(res);
+"""
+
+    /** Охоронець публікації: блокує запит коментаря, що не посилається на id коментаря-адресата. */
+    val GUARD = """
+var G = window.__igbGuard;
+var snip = Array.from(REPLY).slice(0, 12).join('');
+if (G) {
+  G.target = ID; G.snip = snip; G.log = [];
+  return JSON.stringify({status: 'guard', reinstalled: true});
+}
+G = window.__igbGuard = {target: ID, snip: snip, log: []};
+function decode(b) {
+  var d = String(b);
+  try { d = decodeURIComponent(d.replace(/\+/g, ' ')); } catch (e) {}
+  return d.replace(/\\u([0-9a-fA-F]{4})/g, function (m, h) { return String.fromCharCode(parseInt(h, 16)); });
+}
+function inspect(url, body) {
+  var raw = (typeof body === 'string') ? body : ((body && typeof body.toString === 'function') ? body.toString() : '');
+  var d = decode(raw);
+  if (!G.snip || d.indexOf(G.snip) < 0) return null;
+  var ok = raw.indexOf(G.target) >= 0 || d.indexOf(G.target) >= 0;
+  var keys = [], re = /(?:^|&)([A-Za-z_]{2,40})=/g, m;
+  while ((m = re.exec(raw)) && keys.length < 8) keys.push(m[1]);
+  G.log.push({url: String(url).slice(0, 80), ok: ok, keys: keys.join(',')});
+  return ok;
+}
+var origFetch = window.fetch;
+window.fetch = function (input, init) {
+  try {
+    var url = (typeof input === 'string') ? input : ((input && input.url) || '');
+    var r = inspect(url, init && init.body);
+    if (r === false) return Promise.reject(new TypeError('igb: not a threaded reply'));
+  } catch (e) {}
+  return origFetch.apply(this, arguments);
+};
+var xOpen = XMLHttpRequest.prototype.open, xSend = XMLHttpRequest.prototype.send;
+XMLHttpRequest.prototype.open = function (method, url) { this.__igbU = url; return xOpen.apply(this, arguments); };
+XMLHttpRequest.prototype.send = function (body) {
+  try {
+    var r = inspect(this.__igbU || '', body);
+    if (r === false) {   // публікацію не відправляємо; сторінка отримує звичайну мережеву помилку
+      var self = this;
+      setTimeout(function () { try { self.dispatchEvent(new ProgressEvent('error')); } catch (e) {} }, 0);
+      return;
+    }
+  } catch (e) {}
+  return xSend.apply(this, arguments);
+};
+return JSON.stringify({status: 'guard', reinstalled: false});
+"""
+
+    /** Що охоронець бачив: blocked, seen, okCount, url, keys. */
+    val GUARDLOG = """
+var G = window.__igbGuard;
+var log = (G && G.log) || [];
+var bad = 0, good = 0, last = null;
+for (var i = 0; i < log.length; i++) { if (log[i].ok) good++; else bad++; last = log[i]; }
+return JSON.stringify({status: 'guardlog', installed: !!G, blocked: bad > 0, seen: log.length, okCount: good,
+                       url: last ? last.url : '', keys: last ? last.keys : ''});
 """
 
     /** Стан після публікації: done (поле очистилось) і blocked (діалог «спробуйте пізніше»). */

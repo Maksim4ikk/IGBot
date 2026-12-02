@@ -113,7 +113,7 @@ def _explain(e: Exception) -> str:
 
 
 # ── профіль і списки ────────────────────────────────────────────────
-def _profile_info(cl: WebInstaClient, uid: str) -> dict:
+def _profile_info_raw(cl: WebInstaClient, uid: str) -> dict:
     """Ім'я, опис, аватар і лічильники власного профілю. Порожній dict, якщо Instagram не віддав (напр. 429)."""
     try:
         data = cl._req("GET", f"{cl.API}/users/{uid}/info/", context="дані профілю", quiet_html=True)
@@ -133,30 +133,56 @@ def _profile_info(cl: WebInstaClient, uid: str) -> dict:
         return {}
 
 
+# v4: пропуск джерел опису профілю після невдачі
+_INFO_SKIP_UNTIL = 0.0
+_WEBINFO_SKIP_UNTIL = 0.0
+
+
+def _profile_info(cl: WebInstaClient, uid: str) -> dict:
+    """users/<id>/info/ інколи годинами віддає 429 — після невдачі годину його не чіпаємо (щоб не плодити помилки)."""
+    global _INFO_SKIP_UNTIL
+    if time.time() < _INFO_SKIP_UNTIL:
+        return {}
+    head = _profile_info_raw(cl, uid)
+    if not head:
+        _INFO_SKIP_UNTIL = time.time() + 3600
+    return head
+
+
 def _profile_info_web(cl: WebInstaClient, username: str) -> dict:
-    """Запасний опис профілю через web_profile_info (інший ендпоінт, ніж users/<id>/info/, і ліміт окремий)."""
+    """Запасні джерела опису профілю: accounts/current_user (власний профіль) і web_profile_info."""
+    global _WEBINFO_SKIP_UNTIL
+    if time.time() < _WEBINFO_SKIP_UNTIL:
+        return {}
+
     def num(v) -> int:
         try:
             return int(v)
         except (TypeError, ValueError):
             return -1
 
-    try:
-        data = cl._req("GET", f"{cl.API}/users/web_profile_info/?username={quote(username)}",
-                       context="дані профілю (web)", quiet_html=True)
-        user = (data.get("data") or {}).get("user") or {}
-        if not user:
-            return {}
-        return {
-            "full_name": user.get("full_name") or "",
-            "bio": user.get("biography") or "",
-            "pic": user.get("profile_pic_url_hd") or user.get("profile_pic_url") or "",
-            "followers_count": num((user.get("edge_followed_by") or {}).get("count")),
-            "following_count": num((user.get("edge_follow") or {}).get("count")),
-        }
-    except (PleaseWaitFewMinutes, ApiError, UserNotFound, LoginRequired, requests.RequestException) as e:
-        log.info("[Профіль] web_profile_info теж не віддав опис профілю (%s)", e)
-        return {}
+    sources = (
+        ("current_user", f"{cl.API}/accounts/current_user/?edit=true", lambda d: d.get("user") or {}),
+        ("web_profile_info", f"{cl.API}/users/web_profile_info/?username={quote(username)}",
+         lambda d: (d.get("data") or {}).get("user") or {}),
+    )
+    for name, url, pick in sources:
+        try:
+            data = cl._req("GET", url, context=f"дані профілю ({name})", quiet_html=True)
+        except (PleaseWaitFewMinutes, ApiError, UserNotFound, LoginRequired, requests.RequestException) as e:
+            log.info("[Профіль] %s не віддав опис профілю (%s)", name, str(e)[:90])
+            continue
+        user = pick(data)
+        if user:
+            return {
+                "full_name": user.get("full_name") or "",
+                "bio": user.get("biography") or "",
+                "pic": user.get("profile_pic_url_hd") or user.get("profile_pic_url") or "",
+                "followers_count": num((user.get("edge_followed_by") or {}).get("count")),
+                "following_count": num((user.get("edge_follow") or {}).get("count")),
+            }
+    _WEBINFO_SKIP_UNTIL = time.time() + 3600
+    return {}
 
 
 def _fetch_users(cl: WebInstaClient, uid: str, kind: str):

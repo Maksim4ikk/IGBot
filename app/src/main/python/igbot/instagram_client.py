@@ -190,13 +190,14 @@ class WebInstaClient:
             raise ApiError(msg or f"status=fail ({resp.status_code})")
         return data
 
-    # ── v3: запасні шляхи, коли Instagram віддає API як HTML / 404 / 429 ─────────────────
+    # ── v4: запасні шляхи, коли Instagram віддає API як HTML / 404 / 429 ─────────────────
     MOBILE_APP_ID = "1217981644879628"   # X-IG-App-ID мобільного сайту (для настільного — APP_ID)
     WEB_CLASS = "com.maks.igbot.web.WebComments"
     WEB_FIRST_TTL = 6 * 3600             # скільки секунд після невдачі одразу йдемо через WebView
     _WEB_FIRST: dict = {}                # sessionid -> час, до якого запити йдуть через WebView
     _APP_ID_OK: dict = {}                # "mobile" / "desktop" -> app id, з яким Instagram віддав JSON
     _APP_ID_LOADED = False
+    _LOG_SEEN: dict = {}
 
     def _ua_kind(self) -> str:
         return "mobile" if "mobile" in str(self.session.headers.get("User-Agent", "")).lower() else "desktop"
@@ -224,6 +225,21 @@ class WebInstaClient:
         except Exception:
             pass
 
+    @classmethod
+    def _log_once(cls, key: str, text: str, ttl: float = 900.0) -> None:
+        """Той самий рядок журналу не частіше, ніж раз на ttl секунд."""
+        now = time.time()
+        if cls._LOG_SEEN.get(key, 0) > now:
+            return
+        cls._LOG_SEEN[key] = now + ttl
+        log.info(text)
+
+    @staticmethod
+    def _endpoint(url: str) -> str:
+        p = url.split("?", 1)[0]
+        p = p[p.find("/api/v1/"):] if "/api/v1/" in p else p
+        return re.sub(r"/\d{5,}", "/#", p)[:70]
+
     @staticmethod
     def _soft_block(e: Exception) -> bool:
         """Відмови, які Instagram дає клієнтам «не з браузера»: HTML замість JSON, 404 маршруту, 429, 401/403."""
@@ -236,8 +252,9 @@ class WebInstaClient:
     def _req(self, method: str, url: str, *args, **kwargs) -> dict:
         """Запит до API. Якщо Instagram віддав HTML / 404 / 429 (типова «тиха» відмова клієнтам не з браузера):
         1) пробуємо інший X-IG-App-ID (мобільний сайт і настільний мають різні);
-        2) далі — той самий запит зсередини WebView (справжній браузерний відбиток).
-        Шлях, що спрацював, запам'ятовується на кілька годин."""
+        2) далі — той самий запит усередині WebView (справжній браузерний відбиток; Kotlin сам пробує і мобільний,
+           і настільний User-Agent — деякі маршрути віддають JSON лише настільному).
+        Шлях, що спрацював, запам'ятовується на кілька годин. Про невдачу пишемо один стислий рядок."""
         if "/api/v1/" not in url:
             return self._req_raw(method, url, *args, **kwargs)
         self._load_app_ids()
@@ -246,13 +263,16 @@ class WebInstaClient:
         if known and self.session.headers.get("X-IG-App-ID") != known:
             self.session.headers["X-IG-App-ID"] = known
         sid = self._cookie("sessionid")
+        ep = self._endpoint(url)
+        quiet = bool(kwargs.get("quiet_html"))
+        raw_kwargs = dict(kwargs, quiet_html=True)  # докладний лог HTML нам не потрібен — підсумок напишемо самі
         if self._WEB_FIRST.get(sid, 0) > time.time():
             try:
                 return self._web_req(method, url, kwargs)
             except _WebUnavailable as w:
-                log.info("[Web] WebView-запит не дав JSON (%s) — пробую звичайний", w)
+                self._log_once("w:" + ep, f"[Web] {ep}: WebView не дав JSON ({w}) — пробую звичайний запит")
         try:
-            return self._req_raw(method, url, *args, **kwargs)
+            return self._req_raw(method, url, *args, **raw_kwargs)
         except (UserNotFound, PleaseWaitFewMinutes, ApiError, LoginRequired) as first:
             if not self._soft_block(first):
                 raise
@@ -261,7 +281,7 @@ class WebInstaClient:
                 alt = self.MOBILE_APP_ID if cur == self.APP_ID else self.APP_ID
                 self.session.headers["X-IG-App-ID"] = alt
                 try:
-                    data = self._req_raw(method, url, *args, **kwargs)
+                    data = self._req_raw(method, url, *args, **raw_kwargs)
                     self._remember_app_id(kind, alt)
                     log.info("[Web] Instagram віддав JSON з X-IG-App-ID %s — запам'ятав для %s UA", alt, kind)
                     return data
@@ -270,15 +290,16 @@ class WebInstaClient:
             try:
                 data = self._web_req(method, url, kwargs)
             except _WebUnavailable as w:
-                log.info("[Web] WebView-запит не дав JSON (%s)", w)
+                if not quiet:
+                    self._log_once("f:" + ep, f"[Web] {ep}: JSON не отримано (звичайний запит: {first}; WebView: {w})", 600.0)
                 raise first
             self._WEB_FIRST[sid] = time.time() + self.WEB_FIRST_TTL
-            log.info("[Web] Instagram віддає JSON лише браузеру — наступні запити іду через WebView (~%d год)",
-                     self.WEB_FIRST_TTL // 3600)
+            self._log_once("ok:" + sid, "[Web] Instagram віддає JSON лише браузеру — наступні запити іду через WebView "
+                           f"(~{self.WEB_FIRST_TTL // 3600} год)", 3600.0)
             return data
 
     def _web_req(self, method: str, url: str, kwargs: dict) -> dict:
-        """Той самий запит зсередини WebView (com.maks.igbot.web.WebComments.request)."""
+        """Той самий запит усередині WebView (com.maks.igbot.web.WebComments.request)."""
         try:
             from java import jclass  # доступно лише в Chaquopy (Android)
         except ImportError as e:
@@ -304,19 +325,15 @@ class WebInstaClient:
         except ValueError as e:
             raise _WebUnavailable("некоректна відповідь WebView") from e
         if not res.get("ok"):
-            raise _WebUnavailable(f"{res.get('status', '?')}: {str(res.get('detail', ''))[:160]}")
+            raise _WebUnavailable(f"{res.get('status', '?')}: {str(res.get('detail', ''))[:140]}")
         status = int(res.get("status") or 0)
         text = str(res.get("text") or "")
         try:
             body_json = json.loads(text)
         except ValueError:
-            raise _WebUnavailable(
-                f"HTTP {status} {str(res.get('ctype') or '')[:40]}, початок {text[:80]!r}; {res.get('note', '')}"
-            ) from None
+            raise _WebUnavailable(str(res.get("note") or f"HTTP {status}, не JSON")) from None
         if not isinstance(body_json, dict):
             raise _WebUnavailable("відповідь не є об'єктом")
-        if res.get("appId"):
-            self._remember_app_id(kind, str(res["appId"]))
         return self._check_json(body_json, status, method, path)
 
     def _check_json(self, data: dict, status: int, method: str, path: str) -> dict:
